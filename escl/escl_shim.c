@@ -40,6 +40,9 @@
 #define REQ_MAX        (64 * 1024)
 #define MAX_JOBS       8
 #define ANN_INTERVAL   60
+/* The scanner allows one control session.  If a client walks away mid-job we
+ * must give it back, or the device answers -NG 401 to everyone. */
+#define JOB_IDLE_RELEASE 60
 
 /* ---- configuration ---------------------------------------------------- */
 
@@ -54,7 +57,11 @@ static int cfg_jpeg_color;
 static int cfg_force_source = -1;  /* -1 honour request, 0 platen, 1 adf */
 static int cfg_force_mode = -1;    /* -1 honour request, else km_mode */
 static int cfg_addr_pinned;        /* -a was given; do not follow the route */
+static int cfg_batch;              /* ADF job -> one multi-page PDF */
 static char cfg_uuid[40];
+
+#define MAX_BATCH_PAGES  20
+#define MAX_BATCH_BYTES  (64u << 20)
 
 static int g_mdns_fd = -1;         /* -1 = not advertising */
 
@@ -76,6 +83,7 @@ typedef struct {
     int pages;
     int net_open;
     int finished;      /* no further documents for this job */
+    time_t last_use;   /* last NextDocument served, to release the session */
     kmnet net;
     char uuid[40];
 } escl_job;
@@ -648,6 +656,72 @@ static void status_xml(sbuf *s) {
 
 /* ---- scanning --------------------------------------------------------- */
 
+/* Batch mode: pull the whole feeder and answer with one multi-page PDF.
+ * Every client seen so far keeps a single document per job (OpenAirScan and
+ * ScanAble both discard the rest), so a single document is the only shape
+ * that survives them.  Costs one long response: ~10 s per sheet. */
+static int job_batch(escl_job *j, sbuf *out, const char **ctype) {
+    km_page store[MAX_BATCH_PAGES];
+    const km_page *pages[MAX_BATCH_PAGES];
+    size_t total = 0;
+    int n = 0;
+
+    while (n < MAX_BATCH_PAGES && total < MAX_BATCH_BYTES) {
+        int rc;
+
+        if (kmnet_begin(&j->net, &j->p, n + 1) < 0) {
+            fprintf(stderr, "escl: batch job %d: cannot start page %d\n",
+                    j->id, n + 1);
+            break;
+        }
+        rc = kmnet_read_page(&j->net, &j->p, &store[n]);
+        if (rc <= 0) {
+            if (rc < 0) {
+                fprintf(stderr, "escl: batch job %d: read error after %d page(s)\n",
+                        j->id, n);
+            }
+            break;
+        }
+        total += store[n].len;
+        n++;
+    }
+
+    if (j->net_open) {
+        kmnet_close(&j->net);
+        j->net_open = 0;
+    }
+    j->finished = 1;
+
+    if (n == 0) {
+        j->state = JOB_ABORTED;
+        return 0;
+    }
+
+    for (int i = 0; i < n; i++) {
+        pages[i] = &store[i];
+    }
+    if (pdf_from_pages(pages, n, out) < 0) {
+        for (int i = 0; i < n; i++) {
+            km_page_free(&store[i]);
+        }
+        j->state = JOB_ABORTED;
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        km_page_free(&store[i]);
+    }
+
+    j->pages = n;
+    j->state = JOB_COMPLETED;
+    *ctype = "application/pdf";
+    if (cfg_verbose) {
+        fprintf(stderr, "escl: batch job %d: %d page(s), %zu bytes\n",
+                j->id, n, out->len);
+    }
+    return 1;
+}
+
+
 /* Produce the next document for a job.
  *   1  *out holds a document, *ctype its media type
  *   0  no more documents (job finished)
@@ -678,6 +752,11 @@ static int job_next(escl_job *j, sbuf *out, const char **ctype) {
         j->finished = 1;
         j->state = JOB_COMPLETED;
         return 0;
+    }
+
+    if (cfg_batch && j->p.source == KM_SOURCE_ADF && !j->want_jpeg &&
+        j->pages == 0) {
+        return job_batch(j, out, ctype);
     }
 
     if (kmnet_begin(&j->net, &j->p, j->pages + 1) < 0) {
@@ -948,6 +1027,7 @@ static void handle_conn(int fd) {
         const char *ctype = "application/pdf";
 
         r = job_next(j, &doc, &ctype);
+        j->last_use = time(NULL);
         if (cfg_verbose) {
             fprintf(stderr, "escl: NextDocument job %d -> %s (%zu bytes, "
                             "%d page(s) so far)\n", j->id,
@@ -1127,6 +1207,10 @@ static void usage(const char *argv0) {
             "            For clients with no colour selector (ScanAble always\n"
             "            sends RGB24).  A mono capture cannot be returned as\n"
             "            JPEG, so ask the client for PDF\n"
+            "  -b        batch: an ADF job is scanned to completion and returned\n"
+            "            as one multi-page PDF.  Off-spec, but it is the only way\n"
+            "            clients that keep just one document per job save every\n"
+            "            page.  PDF output only; JPEG requests stay per-page\n"
             "  -v        verbose\n"
             "\n"
             "The shim needs no libusb, libjpeg or SANE: it reaches the scanner\n"
@@ -1152,7 +1236,7 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_stop);
     signal(SIGINT, on_stop);
 
-    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vjs:m:")) != -1) {
+    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vjbs:m:")) != -1) {
         switch (opt) {
         case 'H': cfg_scanner_host = optarg; break;
         case 'P': cfg_scanner_port = atoi(optarg); break;
@@ -1161,6 +1245,7 @@ int main(int argc, char **argv) {
         case 'h': cfg_hostname = optarg; break;
         case 'v': cfg_verbose = 1; break;
         case 'j': cfg_jpeg_color = 1; break;
+        case 'b': cfg_batch = 1; break;
         case 's':
             if (strcasecmp(optarg, "platen") == 0 ||
                 strcasecmp(optarg, "flatbed") == 0) {
@@ -1269,6 +1354,9 @@ int main(int argc, char **argv) {
                 cfg_force_mode == KM_MODE_COLOR ? "colour" :
                 cfg_force_mode == KM_MODE_GRAY ? "gray" : "lineart");
     }
+    if (cfg_batch) {
+        fprintf(stderr, "escl: batch mode: ADF jobs return one multi-page PDF\n");
+    }
 
     if (g_mdns_fd >= 0) {
         mdns_announce(g_mdns_fd);
@@ -1318,6 +1406,27 @@ int main(int argc, char **argv) {
 
                 handle_conn(cfd);
                 close(cfd);
+            }
+        }
+
+        /* A client that stops polling would otherwise hold the scanner's
+         * single control session, and the device then answers -NG 401 to
+         * everyone until it times out.  Give the session back. */
+        for (int i = 0; i < MAX_JOBS; i++) {
+            escl_job *j = &jobs[i];
+
+            if (j->id && j->net_open && j->last_use &&
+                time(NULL) - j->last_use >= JOB_IDLE_RELEASE) {
+                kmnet_close(&j->net);
+                j->net_open = 0;
+                if (!j->finished) {
+                    j->finished = 1;
+                    j->state = j->pages ? JOB_COMPLETED : JOB_ABORTED;
+                }
+                if (cfg_verbose) {
+                    fprintf(stderr, "escl: job %d idle, released scanner\n",
+                            j->id);
+                }
             }
         }
 

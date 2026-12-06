@@ -26,6 +26,9 @@ int sb_printf(sbuf *s, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 void sb_free(sbuf *s);
 
+/* Render pages as one PDF, in order.  Returns 0 on success. */
+int pdf_from_pages(const km_page *const *pages, int n, sbuf *out);
+
 /* Render one page as a PDF.  Returns 0 on success. */
 int pdf_from_page(const km_page *pg, sbuf *out);
 

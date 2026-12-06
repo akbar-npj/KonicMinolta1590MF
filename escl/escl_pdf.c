@@ -1,4 +1,4 @@
-// Minimal single-page PDF writer for the eSCL shim.  See escl_pdf.h.
+// Minimal PDF writer for the eSCL shim.  See escl_pdf.h.
 //
 // Copyright 2026 the KonicMinolta1590MF contributors
 // GPL-2.0-or-later
@@ -71,36 +71,35 @@ void sb_free(sbuf *s) {
 
 /* ------------------------------------------------------------------ */
 
-#define PDF_OBJ_COUNT 5
+/* Object layout: 1 catalog, 2 page tree, then three objects per page --
+ * page, content stream, image XObject -- at 3+3i, 4+3i, 5+3i. */
+static long obj_page(int i) { return 3 + 3L * i; }
+static long obj_content(int i) { return 4 + 3L * i; }
+static long obj_image(int i) { return 5 + 3L * i; }
 
-int pdf_from_page(const km_page *pg, sbuf *out) {
-    long offs[PDF_OBJ_COUNT + 1];
-    double wpt, hpt;
-    const char *colorspace;
-    int bpc;
+int pdf_from_pages(const km_page *const *pages, int n, sbuf *out) {
+    long *offs;
+    long xref;
+    int obj_count;
 
     memset(out, 0, sizeof(*out));
-    memset(offs, 0, sizeof(offs));
 
-    if (!pg || !pg->data || pg->len == 0 || pg->width == 0 || pg->height == 0) {
+    if (!pages || n <= 0) {
         return -1;
     }
-    if (pg->dpi == 0) {
-        return -1;
+    for (int i = 0; i < n; i++) {
+        const km_page *pg = pages[i];
+
+        if (!pg || !pg->data || pg->len == 0 || pg->width == 0 ||
+            pg->height == 0 || pg->dpi == 0) {
+            return -1;
+        }
     }
 
-    wpt = (double)pg->width * 72.0 / (double)pg->dpi;
-    hpt = (double)pg->height * 72.0 / (double)pg->dpi;
-
-    if (pg->is_jpeg) {
-        colorspace = "/DeviceRGB";
-        bpc = 8;
-    } else if (pg->mode == KM_MODE_GRAY) {
-        colorspace = "/DeviceGray";
-        bpc = 8;
-    } else {
-        colorspace = "/DeviceGray";
-        bpc = 1;
+    obj_count = 2 + 3 * n;
+    offs = calloc((size_t)obj_count + 1, sizeof(*offs));
+    if (!offs) {
+        return -1;
     }
 
     /* Header.  The binary comment keeps transfer tools from mangling it. */
@@ -116,96 +115,127 @@ int pdf_from_page(const km_page *pg, sbuf *out) {
 
     /* 2: page tree */
     offs[2] = (long)out->len;
-    if (sb_printf(out,
-                  "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n") < 0) {
+    if (sb_printf(out, "2 0 obj\n<< /Type /Pages /Kids [") < 0) {
+        goto fail;
+    }
+    for (int i = 0; i < n; i++) {
+        if (sb_printf(out, "%s%ld 0 R", i ? " " : "", obj_page(i)) < 0) {
+            goto fail;
+        }
+    }
+    if (sb_printf(out, "] /Count %d >>\nendobj\n", n) < 0) {
         goto fail;
     }
 
-    /* 3: page */
-    offs[3] = (long)out->len;
-    if (sb_printf(out,
-                  "3 0 obj\n<< /Type /Page /Parent 2 0 R "
-                  "/MediaBox [0 0 %.2f %.2f] "
-                  "/Resources << /XObject << /Im0 5 0 R >> "
-                  "/ProcSet [/PDF /ImageB /ImageC /ImageI] >> "
-                  "/Contents 4 0 R >>\nendobj\n",
-                  wpt, hpt) < 0) {
-        goto fail;
-    }
+    for (int i = 0; i < n; i++) {
+        const km_page *pg = pages[i];
+        double wpt = (double)pg->width * 72.0 / (double)pg->dpi;
+        double hpt = (double)pg->height * 72.0 / (double)pg->dpi;
+        const char *colorspace;
+        int bpc;
 
-    /* 4: content stream */
-    {
-        char content[160];
-        int clen = snprintf(content, sizeof(content),
-                            "q\n%.2f 0 0 %.2f 0 0 cm\n/Im0 Do\nQ\n", wpt, hpt);
+        if (pg->is_jpeg) {
+            colorspace = "/DeviceRGB";
+            bpc = 8;
+        } else if (pg->mode == KM_MODE_GRAY) {
+            colorspace = "/DeviceGray";
+            bpc = 8;
+        } else {
+            colorspace = "/DeviceGray";
+            bpc = 1;
+        }
 
-        if (clen < 0) {
+        offs[obj_page(i)] = (long)out->len;
+        if (sb_printf(out,
+                      "%ld 0 obj\n<< /Type /Page /Parent 2 0 R "
+                      "/MediaBox [0 0 %.2f %.2f] "
+                      "/Resources << /XObject << /Im0 %ld 0 R >> "
+                      "/ProcSet [/PDF /ImageB /ImageC /ImageI] >> "
+                      "/Contents %ld 0 R >>\nendobj\n",
+                      obj_page(i), wpt, hpt, obj_image(i), obj_content(i)) < 0) {
             goto fail;
         }
-        offs[4] = (long)out->len;
-        if (sb_printf(out, "4 0 obj\n<< /Length %d >>\nstream\n", clen) < 0) {
-            goto fail;
-        }
-        if (sb_put(out, content, (size_t)clen) < 0 ||
-            sb_put(out, "endstream\nendobj\n", 17) < 0) {
-            goto fail;
-        }
-    }
 
-    /* 5: image XObject */
-    offs[5] = (long)out->len;
-    if (sb_printf(out,
-                  "5 0 obj\n<< /Type /XObject /Subtype /Image "
-                  "/Width %u /Height %u /ColorSpace %s /BitsPerComponent %d ",
-                  pg->width, pg->height, colorspace, bpc) < 0) {
-        goto fail;
-    }
+        {
+            char content[160];
+            int clen = snprintf(content, sizeof(content),
+                                "q\n%.2f 0 0 %.2f 0 0 cm\n/Im0 Do\nQ\n", wpt, hpt);
 
-    if (pg->is_jpeg) {
-        if (sb_printf(out, "/Filter /DCTDecode ") < 0) {
-            goto fail;
-        }
-    } else if (bpc == 1) {
-        /* The scanner emits 1 = black; PDF DeviceGray uses 0 = black. */
-        if (sb_printf(out, "/Decode [1 0] ") < 0) {
-            goto fail;
-        }
-    }
-
-    if (sb_printf(out, "/Length %zu >>\nstream\n", pg->len) < 0) {
-        goto fail;
-    }
-    if (sb_put(out, pg->data, pg->len) < 0) {
-        goto fail;
-    }
-    if (sb_put(out, "\nendstream\nendobj\n", 18) < 0) {
-        goto fail;
-    }
-
-    /* Cross-reference table. */
-    {
-        long xref = (long)out->len;
-
-        if (sb_printf(out, "xref\n0 %d\n", PDF_OBJ_COUNT + 1) < 0) {
-            goto fail;
-        }
-        if (sb_put(out, "0000000000 65535 f \n", 20) < 0) {
-            goto fail;
-        }
-        for (int i = 1; i <= PDF_OBJ_COUNT; i++) {
-            if (sb_printf(out, "%010ld 00000 n \n", offs[i]) < 0) {
+            if (clen < 0) {
+                goto fail;
+            }
+            offs[obj_content(i)] = (long)out->len;
+            if (sb_printf(out, "%ld 0 obj\n<< /Length %d >>\nstream\n",
+                          obj_content(i), clen) < 0) {
+                goto fail;
+            }
+            if (sb_put(out, content, (size_t)clen) < 0 ||
+                sb_put(out, "endstream\nendobj\n", 17) < 0) {
                 goto fail;
             }
         }
+
+        offs[obj_image(i)] = (long)out->len;
         if (sb_printf(out,
-                      "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%ld\n%%%%EOF\n",
-                      PDF_OBJ_COUNT + 1, xref) < 0) {
+                      "%ld 0 obj\n<< /Type /XObject /Subtype /Image "
+                      "/Width %u /Height %u /ColorSpace %s /BitsPerComponent %d ",
+                      obj_image(i), pg->width, pg->height, colorspace, bpc) < 0) {
+            goto fail;
+        }
+
+        if (pg->is_jpeg) {
+            if (sb_printf(out, "/Filter /DCTDecode ") < 0) {
+                goto fail;
+            }
+        } else if (bpc == 1) {
+            /* The scanner emits 1 = black; PDF DeviceGray uses 0 = black. */
+            if (sb_printf(out, "/Decode [1 0] ") < 0) {
+                goto fail;
+            }
+        }
+
+        if (sb_printf(out, "/Length %zu >>\nstream\n", pg->len) < 0) {
+            goto fail;
+        }
+        if (sb_put(out, pg->data, pg->len) < 0) {
+            goto fail;
+        }
+        if (sb_put(out, "\nendstream\nendobj\n", 18) < 0) {
             goto fail;
         }
     }
+
+    /* Cross-reference table. */
+    xref = (long)out->len;
+    if (sb_printf(out, "xref\n0 %d\n", obj_count + 1) < 0) {
+        goto fail;
+    }
+    if (sb_put(out, "0000000000 65535 f \n", 20) < 0) {
+        goto fail;
+    }
+    for (int i = 1; i <= obj_count; i++) {
+        if (sb_printf(out, "%010ld 00000 n \n", offs[i]) < 0) {
+            goto fail;
+        }
+    }
+    if (sb_printf(out,
+                  "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%ld\n%%%%EOF\n",
+                  obj_count + 1, xref) < 0) {
+        goto fail;
+    }
+
+    free(offs);
     return 0;
 
 fail:
+    free(offs);
     sb_free(out);
     return -1;
+}
+
+int pdf_from_page(const km_page *pg, sbuf *out) {
+    const km_page *one[1];
+
+    one[0] = pg;
+    return pdf_from_pages(one, 1, out);
 }

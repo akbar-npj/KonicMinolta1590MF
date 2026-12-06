@@ -111,6 +111,7 @@ Options:
 | `-j` | serve JPEG requests as colour captures (see §3.4) |
 | `-s platen` / `-s adf` | ignore the source in the request and always scan the glass or the feeder (see §3.5) |
 | `-m lineart` / `-m gray` / `-m colour` | ignore the colour mode in the request (see §3.5) |
+| `-b` | batch: an ADF job returns one multi-page PDF (see §3.5) |
 | `-v` | log every request |
 
 **Control page.** The shim also serves a one-page web control at
@@ -273,6 +274,19 @@ encoder by design. A mono capture is therefore returned as a PDF (correctly
 labelled `application/pdf`), so in ScanAble set the output format to **PDF** —
 with **JPEG** selected it will receive a PDF and may fail to display it.
 
+**Batch mode (`-b`).** Neither client keeps more than one document per job:
+OpenAirScan overwrites its PDF with each `NextDocument` and ends up with the
+last page, ScanAble fetches one document and then starts a *new* job for the
+next sheet. With `-b` the shim ignores that pattern: an ADF job is scanned to
+completion on the first `NextDocument` and answered with a single multi-page
+PDF, then 404. One document, one file, every page — no client-side merging
+involved.
+
+It is off-spec (eSCL defines one document per call) and the request stays open
+for the whole batch, roughly 10 s per sheet, so a three-sheet job is a 30 s
+response. PDF output only; a client that asks for `image/jpeg` still gets one
+document per page. Batches stop at 20 pages or 64 MB of image data.
+
 ### 3.6 Install as a service
 
 ```bash
@@ -322,12 +336,10 @@ the printer's network first — open `http://192.168.1.3:8080/` in Safari, which
 also the quickest end-to-end test.
 
 **ADF scan saves only the first page.**
-The shim does return every page — a three-sheet job answered 200, 200, 200,
-404, logged as `NextDocument job 1 -> 200 (... 3 page(s) so far)`. OpenAirScan
-does fetch all of them (four `NextDocument` calls for three sheets) but its PDF
-ends up with a single page, so the loss is in the app. Use ScanAble for ADF,
-which handles multi-page jobs, and force the source with `-s adf` (or the
-control page).
+The shim returns every page — a three-sheet job answered 200, 200, 200, 404 —
+but neither client merges them: OpenAirScan keeps only the last document,
+ScanAble fetches one and starts a new job per sheet. Run the shim with **`-b`**;
+the whole batch then arrives as one multi-page PDF. See §3.5.
 
 **"Scanner is busy" / jobs hang.**
 Only one eSCL job can drive the scanner at a time. A previous job may still
