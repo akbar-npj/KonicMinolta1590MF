@@ -52,6 +52,7 @@ static uint32_t cfg_addr;      /* host byte order */
 static int cfg_verbose;
 static int cfg_jpeg_color;
 static int cfg_force_source = -1;  /* -1 honour request, 0 platen, 1 adf */
+static int cfg_force_mode = -1;    /* -1 honour request, else km_mode */
 static char cfg_uuid[40];
 
 /* ---- jobs ------------------------------------------------------------- */
@@ -477,6 +478,13 @@ static int parse_settings(const char *body, size_t len, escl_job *j) {
      * colour and line-art becomes a much larger colour JPEG.  Off by default. */
     if (cfg_jpeg_color && j->want_jpeg && j->p.mode != KM_MODE_COLOR) {
         j->p.mode = KM_MODE_COLOR;
+    }
+
+    /* Some clients never ask for anything but colour (ScanAble has no colour
+     * selector at all and always sends RGB24).  -m forces the capture mode;
+     * it wins over -j, so the two can coexist. */
+    if (cfg_force_mode >= 0) {
+        j->p.mode = (km_mode)cfg_force_mode;
     }
 
     if (tag_int(tmp, "Width", 0) > 0) {
@@ -939,6 +947,10 @@ static void usage(const char *argv0) {
             "  -s src    force the input source: 'platen' or 'adf'.  Some apps\n"
             "            send their own default source whatever the user picked\n"
             "            in the UI; this ignores the request entirely\n"
+            "  -m mode   force the capture mode: 'lineart', 'gray' or 'colour'.\n"
+            "            For clients with no colour selector (ScanAble always\n"
+            "            sends RGB24).  A mono capture cannot be returned as\n"
+            "            JPEG, so ask the client for PDF\n"
             "  -v        verbose\n"
             "\n"
             "The shim needs no libusb, libjpeg or SANE: it reaches the scanner\n"
@@ -956,7 +968,7 @@ int main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
 
-    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vjs:")) != -1) {
+    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vjs:m:")) != -1) {
         switch (opt) {
         case 'H': cfg_scanner_host = optarg; break;
         case 'P': cfg_scanner_port = atoi(optarg); break;
@@ -974,6 +986,26 @@ int main(int argc, char **argv) {
                 cfg_force_source = 1;
             } else {
                 fprintf(stderr, "escl: -s takes platen or adf, not '%s'\n", optarg);
+                return 2;
+            }
+            break;
+        case 'm':
+            if (strcasecmp(optarg, "lineart") == 0 ||
+                strcasecmp(optarg, "bw") == 0 ||
+                strcasecmp(optarg, "mono") == 0) {
+                cfg_force_mode = KM_MODE_LINEART;
+            } else if (strcasecmp(optarg, "gray") == 0 ||
+                       strcasecmp(optarg, "grey") == 0 ||
+                       strcasecmp(optarg, "grayscale") == 0 ||
+                       strcasecmp(optarg, "greyscale") == 0) {
+                cfg_force_mode = KM_MODE_GRAY;
+            } else if (strcasecmp(optarg, "colour") == 0 ||
+                       strcasecmp(optarg, "color") == 0) {
+                cfg_force_mode = KM_MODE_COLOR;
+            } else {
+                fprintf(stderr,
+                        "escl: -m takes lineart, gray or colour, not '%s'\n",
+                        optarg);
                 return 2;
             }
             break;
@@ -1046,6 +1078,11 @@ int main(int argc, char **argv) {
     if (cfg_force_source >= 0) {
         fprintf(stderr, "escl: input source forced to %s\n",
                 cfg_force_source ? "adf" : "platen");
+    }
+    if (cfg_force_mode >= 0) {
+        fprintf(stderr, "escl: capture mode forced to %s\n",
+                cfg_force_mode == KM_MODE_COLOR ? "colour" :
+                cfg_force_mode == KM_MODE_GRAY ? "gray" : "lineart");
     }
 
     if (mdns_fd >= 0) {

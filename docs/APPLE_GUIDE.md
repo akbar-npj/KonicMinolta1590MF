@@ -110,6 +110,7 @@ Options:
 | `-h name` | mDNS host name (default `km1590mf.local`) |
 | `-j` | serve JPEG requests as colour captures (see §3.4) |
 | `-s platen` / `-s adf` | ignore the source in the request and always scan the glass or the feeder (see §3.5) |
+| `-m lineart` / `-m gray` / `-m colour` | ignore the colour mode in the request (see §3.5) |
 | `-v` | log every request |
 
 The advertised address defaults to the **route to the printer**, not the
@@ -208,17 +209,26 @@ Two caveats for third-party eSCL clients:
   scans keep their requested mode and stay grayscale or line-art. Without `-j`
   the behaviour above is unchanged.
 
-### 3.5 When the app insists on the feeder
+### 3.5 When the app won't let you choose
 
-Some clients send their own default `<pwg:InputSource>` whatever the user picked
-in the UI. OpenAirScan, for example, offers a Flatbed/Feeder selector but posted
-`Feeder` even with Flatbed chosen, so a page on the glass came out of the ADF
-(or, with an empty feeder, failed as "no document"). The shim cannot fix that
-from the client side, so it can ignore the request instead:
+Some clients send their own defaults whatever the user picked in the UI. Two
+cases seen in practice:
+
+- **OpenAirScan** offers a Flatbed/Feeder selector but posts `Feeder` even with
+  Flatbed chosen, so a page on the glass came out of the ADF (or, with an empty
+  feeder, failed as "no document").
+- **ScanAble** has no colour-mode control at all. Its whole scan screen is DPI,
+  content type (Auto/Text/Photo), output format and crop; every job is posted as
+  `<scan:ColorMode>RGB24</scan:ColorMode>`, so scans are always colour.
+
+The shim can ignore the request instead:
 
 ```bash
-./escl_shim -H 192.168.1.100 -s platen    # always scan the glass
-./escl_shim -H 192.168.1.100 -s adf       # always scan the feeder
+./escl_shim -H 192.168.1.100 -s platen            # always scan the glass
+./escl_shim -H 192.168.1.100 -s adf               # always scan the feeder
+./escl_shim -H 192.168.1.100 -m lineart           # force 1-bit black and white
+./escl_shim -H 192.168.1.100 -m gray              # force 8-bit grayscale
+./escl_shim -H 192.168.1.100 -s platen -m lineart # both
 ```
 
 With `-v` the log shows both what the client asked for and what was used:
@@ -228,8 +238,14 @@ escl: body: ... <pwg:InputSource>Feeder</pwg:InputSource> ...
 escl: job 1: platen, lineart, 300dpi, 2480x3508 px
 ```
 
-The override is a startup option, not a per-request one, so a client that
-genuinely switches sources needs the shim restarted (or run two instances on
+**`-m` needs a PDF request.** The scanner only produces a JPEG stream in colour
+mode; grayscale and line-art arrive as raw pixels, and this shim has no JPEG
+encoder by design. A mono capture is therefore returned as a PDF (correctly
+labelled `application/pdf`), so in ScanAble set the output format to **PDF** —
+with **JPEG** selected it will receive a PDF and may fail to display it.
+
+Both overrides are startup options, not per-request ones, so a client that
+genuinely switches source or mode needs the shim restarted (or two instances on
 different `-p` ports).
 
 ### 3.6 Install as a service
@@ -290,6 +306,10 @@ unusable on this model and must not be used.
 **A flatbed scan comes out of the feeder (or fails with no document).**
 The app is sending `Feeder` regardless of its own UI. Run the shim with
 `-s platen`; see §3.5.
+
+**Every scan comes out in colour.**
+The app has no colour-mode control and always posts `RGB24`. Run the shim with
+`-m lineart` (or `-m gray`) and set the app's output format to PDF; see §3.5.
 
 **Printing works, scanning returns 503.**
 The shim could not reach `host:54921`. Test with
