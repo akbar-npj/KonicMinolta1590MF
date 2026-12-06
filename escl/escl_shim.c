@@ -685,6 +685,14 @@ static void status_xml(sbuf *s) {
 
 static void handle_conn(int fd);
 
+/* Wall clock for the "how long did that sheet take" log line. */
+static double now_s(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
 /* A batch keeps the accept loop busy for tens of seconds.  Clients poll
  * ScannerStatus (and sometimes re-fetch capabilities) while they wait; if
  * those hang, they conclude the scanner died and drop the response we are
@@ -733,13 +741,19 @@ static int job_batch_inner(escl_job *j, int fd) {
     long sent;
     int n = 0;
     int rc;
+    double t0;
+    double tstart = now_s();
 
     if (kmnet_begin(&j->net, &j->p, 1) < 0) {
         goto fail;
     }
     /* Read page one before committing to a response, so an empty feeder can
      * still be an honest 404. */
+    t0 = now_s();
     rc = kmnet_read_page(&j->net, &j->p, &pg);
+    if (rc > 0 && cfg_verbose) {
+        fprintf(stderr, "escl: sheet 1 scanned in %.1f s\n", now_s() - t0);
+    }
     if (rc == 0) {
         kmnet_close(&j->net);
         j->net_open = 0;
@@ -775,6 +789,9 @@ static int job_batch_inner(escl_job *j, int fd) {
         }
         km_page_free(&pg);
         n++;
+        /* Publish progress as we go: a client polling ScannerStatus during a
+         * long batch then sees ImagesCompleted climb instead of a stuck 0. */
+        j->pages = n;
 
         pump_pending();
 
@@ -784,7 +801,12 @@ static int job_batch_inner(escl_job *j, int fd) {
         if (kmnet_begin(&j->net, &j->p, n + 1) < 0) {
             break;
         }
+        t0 = now_s();
         rc = kmnet_read_page(&j->net, &j->p, &pg);
+        if (rc > 0 && cfg_verbose) {
+            fprintf(stderr, "escl: sheet %d scanned in %.1f s\n", n + 1,
+                    now_s() - t0);
+        }
         if (rc <= 0) {
             break;
         }
@@ -814,8 +836,8 @@ static int job_batch_inner(escl_job *j, int fd) {
         return 2;
     }
     if (cfg_verbose) {
-        fprintf(stderr, "escl: batch job %d: %d page(s), %ld bytes sent\n",
-                j->id, n, sent);
+        fprintf(stderr, "escl: batch job %d: %d page(s), %ld bytes sent in "
+                        "%.1f s\n", j->id, n, sent, now_s() - tstart);
     }
     return 2;
 
@@ -889,7 +911,12 @@ static int job_next(escl_job *j, sbuf *out, const char **ctype, int fd) {
         return -1;
     }
 
+    double t0 = now_s();
+
     rc = kmnet_read_page(&j->net, &j->p, &pg);
+    if (rc > 0 && cfg_verbose) {
+        fprintf(stderr, "escl: page scanned in %.1f s\n", now_s() - t0);
+    }
     if (rc == 0) {
         j->finished = 1;
         j->state = j->pages > 0 ? JOB_COMPLETED : JOB_ABORTED;
@@ -1166,6 +1193,7 @@ static void handle_conn(int fd) {
 
         int r;
         const char *ctype = "application/pdf";
+        double t0 = now_s();
 
         r = job_next(j, &doc, &ctype, fd);
         j->last_use = time(NULL);
@@ -1174,9 +1202,9 @@ static void handle_conn(int fd) {
         }
         if (cfg_verbose) {
             fprintf(stderr, "escl: NextDocument job %d -> %s (%zu bytes, "
-                            "%d page(s) so far)\n", j->id,
+                            "%d page(s) so far, %.1f s)\n", j->id,
                     r > 0 ? "200" : r == 0 ? "404" : "503",
-                    r > 0 ? doc.len : 0, j->pages);
+                    r > 0 ? doc.len : 0, j->pages, now_s() - t0);
         }
         if (r == 1) {
             respond(fd, 200, "OK", ctype, doc.data, doc.len, NULL);
