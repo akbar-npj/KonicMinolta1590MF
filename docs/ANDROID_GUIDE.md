@@ -287,7 +287,48 @@ python3 printer/km1590_print.py --usb document.pdf
 
 ## 5. Mobile Scanning from Android
 
-The scanner operates on USB **Interface 1** (`MI_01`).
+The scanner operates on USB **Interface 1** (`MI_01`). The easiest route is the
+same eSCL (AirScan) shim the Apple guide uses — it speaks standard eSCL over
+HTTP, which Android apps can drive directly.
 
-1. **Via Linux Server**: Run a web scan service (such as `scanserv-js` or a lightweight Flask web UI) on the Linux machine connected to the scanner using `km1590-scan`. You can open the web UI in Chrome on your Android phone and scan directly to PDF/JPEG.
-2. **Via Android USB OTG**: An Android app with USB OTG permissions can claim Interface 1 (`MI_01`), send the Brother `\x1bX\n` scan command packet, receive the raw chunks, decompress PackBits / JPEG, and save the scanned image to Android's `MediaStore` or `Downloads` folder!
+### 5.1 Mopria Scan (recommended, no root, no cable)
+
+1. On the Linux host that has the printer on its LAN, start the shim:
+   ```bash
+   ./escl/escl_shim -H 192.168.1.100 -m lineart -b
+   ```
+   It advertises `_uscan._tcp` and listens on `8080/tcp`.
+2. Install **Mopria Scan** from the Play Store (free, by the Mopria Alliance).
+3. Make sure the phone is on the **same Wi-Fi network** as the printer — mDNS
+   does not cross routers or VLANs.
+4. Open Mopria Scan; **KONICA MINOLTA pagepro 1590MF** appears in the list.
+5. Pick the source in the app (Flatbed or Document feeder) and scan.
+
+Notes:
+
+* `-b` makes an ADF job come back as **one multi-page PDF** instead of one
+  document per sheet, which is the only shape that survives the client apps.
+* `-m lineart` forces 1-bit black and white, which is also the fastest. Drop it
+  to let the app choose colour or grayscale.
+* If the app lists the scanner but the scan fails, open
+  `http://192.168.1.3:8080/` in Chrome on the phone: the control page proves
+  both discovery and the port. It also lets you switch source and colour mode
+  without restarting the shim.
+* The shim's `-v` log shows the app's `User-Agent`, the negotiated source and
+  each document — the first place to look when a scan comes back wrong.
+
+### 5.2 Direct USB OTG
+
+An Android app with USB OTG permissions can claim Interface 1 (`MI_01`), send
+the Brother `\x1bX\n` scan command packet, receive the raw chunks, decompress
+PackBits / JPEG, and save the result to `MediaStore` or `Downloads`. This needs
+a custom app; the eSCL route above needs none.
+
+### 5.3 What the shim must advertise
+
+Strict clients (Mopria, unlike the iOS apps) validate `ScannerCapabilities`
+against the eSCL schema: the root element holds `Platen` and `ADF` directly, and
+the feeder element is spelled `scan:ADF`. A document that nests a second
+`ScannerCapabilities` or writes `scan:Adf` is rejected, and the scanner silently
+never appears in the app.
+
