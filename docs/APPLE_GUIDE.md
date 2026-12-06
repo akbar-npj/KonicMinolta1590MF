@@ -113,6 +113,11 @@ Options:
 | `-m lineart` / `-m gray` / `-m colour` | ignore the colour mode in the request (see §3.5) |
 | `-v` | log every request |
 
+**Control page.** The shim also serves a one-page web control at
+**http://192.168.1.3:8080/** (the address from the startup line above) — tap
+Flatbed / Document feeder / Follow the app, and Black and white / Grayscale /
+Colour. Changes apply to the next job, no restart. See §3.5.
+
 The advertised address defaults to the **route to the printer**, not the
 default route. On a multihomed machine (VPN, Docker, a second Wi-Fi dongle)
 those differ, and advertising the wrong one makes the scanner invisible to
@@ -237,8 +242,8 @@ If an app must be overridden, the shim can ignore the request:
 ```
 
 Both overrides can also be changed while the shim runs: open
-`http://<server>:8080/` in any browser and tap the source or mode you want. The
-change applies to the next job — no restart, no second instance.
+**http://192.168.1.3:8080/** in any browser and tap the source or mode you want.
+The change applies to the next job — no restart, no second instance.
 
 With `-v` the log shows both what the client asked for and what was used:
 
@@ -289,10 +294,11 @@ Check `avahi-browse -rt _uscan._tcp` on the Mac. If it is empty there but works
 on the server, the two machines are on different L2 segments (mDNS does not
 cross routers). Advertise on the printer's network with `-a`.
 
-**Safari says "couldn't connect to the server" for `http://<server>:8080/`.**
+**Safari says "couldn't connect to the server" for `http://192.168.1.3:8080/`.**
 The shim is up but `8080/tcp` is closed in the firewall. This is the default on
 a Fedora host that only ran `android-gateway.sh`, which opens 631 and 5353 but
-not the eSCL port. See §3.1.
+not the eSCL port. See §3.1. Loading the control page is the quickest
+end-to-end test: if it renders, discovery and the port are both fine.
 
 **"Scanner is busy" / jobs hang.**
 Only one eSCL job can drive the scanner at a time. A previous job may still
