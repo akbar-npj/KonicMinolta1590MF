@@ -49,6 +49,7 @@ private:
     FILE *out_;
     std::string job_name_;
     page_params page_params_;
+    bool header_written_;
     int pages_;
 };
 

@@ -1,7 +1,27 @@
+// This file is part of the Konica Minolta pagepro 1590MF driver, derived from
+// the brlaser printer driver's main.cc.
+//
+// Copyright 2013 Peter De Wachter
+// Copyright 2026 the KonicMinolta1590MF contributors
+//
+// brlaser is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, either version 2 of the License, or
+// (at your option) any later version.
+//
+// brlaser is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with brlaser.  If not, see <http://www.gnu.org/licenses/>.
+
 #include <stdio.h>
 #include <signal.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <string.h>
 #include <algorithm>
 #include <functional>
 #include <string>
@@ -66,11 +86,6 @@ page_params build_page_params(const cups_page_header2_t &header) {
         "AUTO", "T1", "T2", "T3", "MP", "MANUAL"
     }};
 
-    static const std::array<std::string, 9> media_types = {{
-        "REGULAR", "THIN", "THICK", "THICK2", "BOND", "TRANSPARENCY",
-        "ENVELOPES", "ENVTHICK", "ENVTHIN"
-    }};
-
     static const std::map<std::string, std::string> sizes = {
         {"A4", "A4"},
         {"A5", "A5"},
@@ -88,6 +103,7 @@ page_params build_page_params(const cups_page_header2_t &header) {
     };
 
     page_params p;
+    p.num_copies = header.NumCopies;
     p.resolution = header.HWResolution[0];
     p.economode = (header.cupsInteger[10] != 0);
     p.duplex = (header.Duplex != 0);
@@ -95,8 +111,13 @@ page_params build_page_params(const cups_page_header2_t &header) {
     if (header.MediaPosition < sources.size()) {
         p.sourcetray = sources[header.MediaPosition];
     }
-    if (header.cupsMediaType < media_types.size()) {
-        p.mediatype = media_types[header.cupsMediaType];
+
+    // The PPD sets both MediaType() and cupsMediaType; the string form carries
+    // the exact PJL MEDIATYPE token (PLAIN, THIN, THICK, ...), so prefer it.
+    if (header.MediaType[0] != '\0') {
+        p.mediatype = header.MediaType;
+    } else {
+        p.mediatype = "PLAIN";
     }
 
     auto size_it = sizes.find(header.cupsPageSizeName);
@@ -113,6 +134,7 @@ page_params build_page_params(const cups_page_header2_t &header) {
 
 int main(int argc, char *argv[]) {
     signal(SIGTERM, sigterm_handler);
+    signal(SIGPIPE, SIG_IGN);
 
     fprintf(stderr, "INFO: %s version %s (Konica Minolta PagePro 1590MF Series Open Source Driver)\n",
             DRIVER_NAME, DRIVER_VERSION);

@@ -132,6 +132,8 @@ cups_raster_t *cupsRasterOpen(int fd, cups_raster_mode_t mode);
 void cupsRasterClose(cups_raster_t *r);
 unsigned cupsRasterReadHeader2(cups_raster_t *r, cups_page_header2_t *h);
 unsigned cupsRasterReadPixels(cups_raster_t *r, unsigned char *p, unsigned len);
+unsigned cupsRasterWriteHeader2(cups_raster_t *r, const cups_page_header2_t *h);
+unsigned cupsRasterWritePixels(cups_raster_t *r, unsigned char *p, unsigned len);
 
 #ifdef __cplusplus
 }
