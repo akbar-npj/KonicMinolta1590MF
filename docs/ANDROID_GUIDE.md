@@ -302,7 +302,9 @@ HTTP, which Android apps can drive directly.
 3. Make sure the phone is on the **same Wi-Fi network** as the printer — mDNS
    does not cross routers or VLANs.
 4. Open Mopria Scan; **KONICA MINOLTA pagepro 1590MF** appears in the list.
-5. Pick the source in the app (Flatbed or Document feeder) and scan.
+5. Scan. Mopria Scan has no source or colour selector: it sends its own
+   default settings. Use the shim's control page to choose Flatbed or Document
+   feeder (see the notes below).
 
 Notes:
 
@@ -310,10 +312,12 @@ Notes:
   document per sheet, which is the only shape that survives the client apps.
 * `-m lineart` forces 1-bit black and white, which is also the fastest. Drop it
   to let the app choose colour or grayscale.
-* If the app lists the scanner but the scan fails, open
-  `http://192.168.1.3:8080/` in Chrome on the phone: the control page proves
-  both discovery and the port. It also lets you switch source and colour mode
-  without restarting the shim.
+* Mopria Scan always asks for the feeder, so an empty ADF makes the scan fail
+  with "scan job could not be completed". Put paper in the feeder, or open
+  `http://192.168.1.3:8080/` in Chrome on the phone and tap **Flatbed**. The
+  choice applies to the next job, with no restart.
+* The same page switches the colour mode, and proves that discovery and the
+  HTTP port both work — worth opening first when the scanner does not appear.
 * The shim's `-v` log shows the app's `User-Agent`, the negotiated source and
   each document — the first place to look when a scan comes back wrong.
 
@@ -331,4 +335,54 @@ against the eSCL schema: the root element holds `Platen` and `ADF` directly, and
 the feeder element is spelled `scan:ADF`. A document that nests a second
 `ScannerCapabilities` or writes `scan:Adf` is rejected, and the scanner silently
 never appears in the app.
+
+### 5.4 How Mopria drives a job, and what the shim must answer
+
+The iOS apps pull `NextDocument` as soon as the job exists. Mopria Scan is a
+*status-driven* client: it creates the job, polls `ScannerStatus`, and only asks
+for the document once the job reaches a terminal state. The shim therefore has
+to report a coherent `JobInfo` throughout, not just at the end:
+
+| time | `JobState` | `ImagesCompleted` | `ImagesToTransfer` |
+|------|------------|-------------------|--------------------|
+| scanning | `Processing` | 0 | 1 |
+| scanned, not fetched | `Completed` | 1 | 1 |
+| after `NextDocument` | `Completed` | 1 | 0 |
+
+Three details matter more than they look:
+
+* `ImagesToTransfer` must not fall to 0 when the scanner finishes — it counts
+  what is *left to deliver*. Setting it from "scan finished" made Mopria see
+  `Completed/1/0`, conclude there was no document to collect, and report a
+  failed scan.
+* Count **documents, not sheets**. Batch mode packs three feeder sheets into one
+  PDF, so the job reports one image; reporting three makes a strict client see
+  `ImagesCompleted > ImagesToTransfer` and stop.
+* `JobUri` and the `Location` from `POST /eSCL/ScanJobs` are absolute URLs on
+  the literal IP address, so they compare equal and need no mDNS lookup.
+
+The shim also serves `GET <job>/ScanImageInfo` (`ActualWidth`, `ActualHeight`,
+`ActualBytesPerLine`), answers `DELETE <job>` with 200 and drops the job from
+`ScannerStatus`, and includes `scan:AdfState` (`ScannerAdfUnknown` when idle,
+`ScannerAdfProcessing` during a feeder job — brscan exposes no paper sensor).
+A completed job stays listed until the client deletes it, as on a real device.
+
+### 5.5 Measured against the device
+
+The status-driven flow was replayed with `curl` against the real scanner, with
+the same polling the app does:
+
+* Platen, A4 at 300 dpi, 1-bit: `Processing/0/1` for 11 s, then
+  `Completed/1/1`; `NextDocument` returned a 1,065,589-byte PDF in 0.0 s, the
+  next call 404'd, and `DELETE` returned 200 and emptied `ScannerStatus`.
+* Feeder with three sheets, same settings and `-b`: `Processing/0/1` for 40 s,
+  then `Completed/1/1`; one `NextDocument` returned a 3,179,549-byte, 3-page
+  PDF, followed by 404 and a clean `DELETE`.
+
+If the app still reports a failure, the log line to read is
+`escl: job N: S page(s) buffered in T s`. Zero pages means the source had
+nothing to scan (feeder empty); a long T with pages means the app's own
+timeout, not the protocol.
+
+
 
