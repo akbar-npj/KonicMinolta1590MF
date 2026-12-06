@@ -336,6 +336,27 @@ the feeder element is spelled `scan:ADF`. A document that nests a second
 `ScannerCapabilities` or writes `scan:Adf` is rejected, and the scanner silently
 never appears in the app.
 
+Mopria Scan decides whether to show its **input-source dropdown** from what the
+device advertises, so the ADF has to look like a real one:
+
+* The input caps follow the schema order `MinWidth`, `MinHeight`, `MaxWidth`,
+  `MaxHeight` (not width before height). A validating client drops an input
+  source whose caps are out of sequence.
+* `<scan:ADF>` carries `<scan:FeederCapacity>` and
+  `<scan:AdfOptions><scan:AdfOption>DetectPaperLoaded</scan:AdfOption>` after
+  the input caps, as real devices do.
+* `ScannerStatus` reports a *known* `scan:AdfState`: `ScannerAdfLoaded` when
+  idle, `ScannerAdfProcessing` during a feeder job, `ScannerAdfEmpty` after a
+  feeder job found no paper. `ScannerAdfUnknown` makes the app treat the
+  feeder as absent and hide the selector.
+* The device `UUID` in capabilities and in the DNS-SD TXT record is a real
+  RFC 4122 value. The spec requires it, and clients key devices on it.
+* DNS-SD publishes `is=platen,adf` (and `duplex=F`, since this is a simplex
+  feeder) alongside `rs=eSCL`.
+
+A client that cached the device before these were right may keep the old view;
+clearing Mopria Scan's app storage forces a fresh capabilities fetch.
+
 ### 5.4 How Mopria drives a job, and what the shim must answer
 
 The iOS apps pull `NextDocument` as soon as the job exists. Mopria Scan is a
@@ -363,9 +384,11 @@ Three details matter more than they look:
 
 The shim also serves `GET <job>/ScanImageInfo` (`ActualWidth`, `ActualHeight`,
 `ActualBytesPerLine`), answers `DELETE <job>` with 200 and drops the job from
-`ScannerStatus`, and includes `scan:AdfState` (`ScannerAdfUnknown` when idle,
-`ScannerAdfProcessing` during a feeder job — brscan exposes no paper sensor).
-A completed job stays listed until the client deletes it, as on a real device.
+`ScannerStatus`, and includes `scan:AdfState` (`ScannerAdfLoaded` when idle,
+`ScannerAdfProcessing` during a feeder job, `ScannerAdfEmpty` after an empty
+tray — brscan exposes no paper sensor, so the state is inferred from the last
+job).  A completed job stays listed until the client deletes it, as on a real
+device.
 
 ### 5.5 Measured against the device
 

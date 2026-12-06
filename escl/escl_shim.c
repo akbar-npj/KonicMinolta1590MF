@@ -603,15 +603,28 @@ static void capabilities_xml(sbuf *s) {
         const char *open = pass == 0
             ? "  <scan:Platen>\n    <scan:PlatenInputCaps>\n"
             : "  <scan:ADF>\n    <scan:AdfSimplexInputCaps>\n";
+        /* Real devices carry FeederCapacity and AdfOptions inside <ADF>, after
+         * the input caps.  Some clients decide whether the feeder exists at
+         * all from these; without them the ADF is advertised but never
+         * offered as a source. */
         const char *close = pass == 0
             ? "    </scan:PlatenInputCaps>\n  </scan:Platen>\n"
-            : "    </scan:AdfSimplexInputCaps>\n  </scan:ADF>\n";
+            : "    </scan:AdfSimplexInputCaps>\n"
+              "    <scan:FeederCapacity>50</scan:FeederCapacity>\n"
+              "    <scan:AdfOptions>\n"
+              "      <scan:AdfOption>DetectPaperLoaded</scan:AdfOption>\n"
+              "    </scan:AdfOptions>\n"
+              "  </scan:ADF>\n";
 
         sb_printf(s, "%s", open);
+        /* The schema fixes this order: MinWidth, MinHeight, MaxWidth,
+         * MaxHeight.  A validating client drops an input source whose caps
+         * are out of sequence, which is one way an ADF disappears from the
+         * app's source list. */
         sb_printf(s,
                   "      <scan:MinWidth>16</scan:MinWidth>\n"
-                  "      <scan:MaxWidth>2480</scan:MaxWidth>\n"
                   "      <scan:MinHeight>16</scan:MinHeight>\n"
+                  "      <scan:MaxWidth>2480</scan:MaxWidth>\n"
                   "      <scan:MaxHeight>3507</scan:MaxHeight>\n"
                   "      <scan:MaxScanRegions>1</scan:MaxScanRegions>\n"
                   "      <scan:SettingProfiles>\n"
@@ -653,10 +666,13 @@ static void capabilities_xml(sbuf *s) {
     sb_printf(s, "</scan:ScannerCapabilities>\n");
 }
 
-/* We have no way to read the feeder sensor over brscan, so report the only
- * thing we know for certain: a feeder job in flight means paper is moving.
- * ScannerAdfUnknown is the honest idle value and, unlike ScannerAdfEmpty, it
- * does not make a client hide its feeder option. */
+/* brscan exposes no paper sensor, so the feeder state is inferred: a feeder
+ * job in flight means paper is moving, and a feeder job that produced no page
+ * means the tray was empty.  Between jobs report Loaded rather than Unknown:
+ * Mopria Scan hides its input-source dropdown when the ADF state is unknown,
+ * and the dropdown is the only way to choose the feeder from that app. */
+static int g_adf_empty;
+
 static const char *adf_state(void) {
     for (int i = 0; i < MAX_JOBS; i++) {
         if (jobs[i].id && jobs[i].p.source == KM_SOURCE_ADF &&
@@ -664,7 +680,7 @@ static const char *adf_state(void) {
             return "ScannerAdfProcessing";
         }
     }
-    return "ScannerAdfUnknown";
+    return g_adf_empty ? "ScannerAdfEmpty" : "ScannerAdfLoaded";
 }
 
 static void status_xml(sbuf *s) {
@@ -883,6 +899,10 @@ out:
     } else {
         j->scan_state = SCAN_DONE;
         j->state = n > 0 ? JOB_COMPLETED : JOB_ABORTED;
+    }
+    /* Remember whether the tray had paper, for ScannerStatus/AdfState. */
+    if (j->p.source == KM_SOURCE_ADF && !failed) {
+        g_adf_empty = n == 0;
     }
     if (cfg_verbose) {
         fprintf(stderr, "escl: job %d: %d page(s) buffered in %.1f s\n",
@@ -1412,7 +1432,10 @@ static void make_uuid(void) {
         h = (h ^ (uint8_t)*p) * 16777619u;
     }
     snprintf(cfg_uuid, sizeof(cfg_uuid),
-             "%08x-1590-4mf0-8a00-%012x", (unsigned)h, (unsigned)(h ^ 0x9e3779b9u));
+             "%08x-1590-4%03x-8%03x-%012x",
+             (unsigned)h, (unsigned)((h >> 12) & 0xfffu),
+             (unsigned)((h >> 20) & 0xfffu),
+             (unsigned)(h ^ 0x9e3779b9u));
 }
 
 static void usage(const char *argv0) {
