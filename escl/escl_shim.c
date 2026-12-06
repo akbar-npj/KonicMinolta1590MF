@@ -884,6 +884,12 @@ static void handle_conn(int fd) {
         const char *ctype = "application/pdf";
 
         r = job_next(j, &doc, &ctype);
+        if (cfg_verbose) {
+            fprintf(stderr, "escl: NextDocument job %d -> %s (%zu bytes, "
+                            "%d page(s) so far)\n", j->id,
+                    r > 0 ? "200" : r == 0 ? "404" : "503",
+                    r > 0 ? doc.len : 0, j->pages);
+        }
         if (r == 1) {
             respond(fd, 200, "OK", ctype, doc.data, doc.len, NULL);
             sb_free(&doc);
