@@ -329,8 +329,10 @@ Edit `ExecStart=` in the unit to match your printer address before enabling.
 | ADF, grayscale, 300 dpi | 2 pages returned, then clean `404` |
 | ADF, 3 sheets, `-b`, ScanAble on iOS 26 | one 3-page PDF, 3.18 MB, one job |
 | ADF, 3 sheets, `-b`, OpenAirScan 3 on iOS 26 | one 3-page PDF, 3.18 MB, then `404` |
+| AirPrint from iOS 26 (Share → Print) | prints; confirmed on the phone |
+| One sheet, lineart, 300 dpi | 8.6 s of scanning; a feeder sheet adds ~4.7 s |
+| `NextDocument` on a finished job | `404` in 0.5 ms |
 | Flatbed, lineart, 600 dpi | 4.26 MB PDF, correct geometry |
-| Second `NextDocument` on a finished job | `404` |
 | `DELETE /eSCL/ScanJobs/N` | 200, job cancelled |
 | mDNS `_uscan._tcp` | discovered by Avahi on the printer's interface |
 | Peak RSS (600 dpi mono page) | **11.4 MB**; idle 1.2 MB |
@@ -361,6 +363,13 @@ The shim returns every page — a three-sheet job answered 200, 200, 200, 404 �
 but neither client merges them: OpenAirScan keeps only the last document,
 ScanAble fetches one and starts a new job per sheet. Run the shim with **`-b`**;
 the whole batch then arrives as one multi-page PDF. See §3.5.
+
+**A three-sheet ADF scan takes about 40 s.**
+That is the device. One A4 page at 300 dpi, line-art takes 8.6 s to scan, and a
+feeder sheet adds ~4.7 s of feed and eject, so 3 × ~13 s is the floor. The
+`404` that ends the job answers in 0.5 ms, and nothing waits between sheets —
+with `-v` the log gives each sheet's time, so a gap would be visible. Lower the
+resolution to 200 dpi for roughly a third off.
 
 **With `-b` the app sits on "scanning" and saves nothing.**
 The client gave up before the batch finished; the log says which:
