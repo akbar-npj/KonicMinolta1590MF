@@ -159,17 +159,32 @@ eSCL scanning to the user**. There is no system "scan from network scanner" UI �
 the Files/Notes scan features use the camera. So the shim's service will be
 discovered but no built-in app will use it.
 
-Practical options, in order of convenience:
+Practical options — these are **alternatives, not cumulative**. If you use an
+eSCL app, you do not need scan-to-web, and vice versa:
 
 1. **eSCL scanner app.** Any App Store app that implements an eSCL/AirScan
    client will find the advertised service and produce a PDF you can save to
-   Files. This needs no server-side work.
+   Files. This needs no server-side work — the app drives the endpoints the
+   shim already serves. Note that iOS 14+ asks for **Local Network** permission
+   on first launch; if it is denied, discovery silently returns nothing.
 2. **Scan on the Mac, hand off via iCloud Drive.** Image Capture → save to
    iCloud Drive → open on the phone. Two taps, no extra software.
 3. **Scan-to-web.** Put a tiny endpoint next to the shim that runs
    `scanimage --format=pdf` and serves the result; Safari → "Save to Files".
-   Useful if you want phones to scan without a Mac in the loop, but it is a
-   separate piece of glue and is not part of this repository.
+   Only worth building if you want phones to scan *without* installing an app
+   and without a Mac in the loop. It is a separate piece of glue and is not
+   part of this repository.
+
+Two caveats for third-party eSCL clients:
+
+- The shim advertises only plain `_uscan._tcp` (`rs=eSCL`), not the TLS variant
+  `_uscans._tcp`. Every mainstream client accepts plain eSCL; an app that
+  requires TLS will not list the scanner.
+- A request for `image/jpeg` in grayscale or line-art mode is served as a PDF
+  (correctly labelled `application/pdf`), because the scanner only produces a
+  JPEG stream in colour mode. Clients that honour `Content-Type` are fine;
+  clients that assume JPEG bytes regardless will not be. Most eSCL apps default
+  to PDF for documents, so this is rarely encountered.
 
 ### 3.5 Install as a service
 
