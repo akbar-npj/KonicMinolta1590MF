@@ -221,7 +221,12 @@ cases seen in practice:
   content type (Auto/Text/Photo), output format and crop; every job is posted as
   `<scan:ColorMode>RGB24</scan:ColorMode>`, so scans are always colour.
 
-The shim can ignore the request instead:
+**Let each app be itself.** OpenAirScan always posts `Feeder`, ScanAble always
+posts `Platen`. Start the shim with no `-s` and each app selects its own source:
+OpenAirScan drives the feeder, ScanAble drives the glass. This is the least
+surprising arrangement and needs no restarts.
+
+If an app must be overridden, the shim can ignore the request:
 
 ```bash
 ./escl_shim -H 192.168.1.100 -s platen            # always scan the glass
@@ -231,11 +236,15 @@ The shim can ignore the request instead:
 ./escl_shim -H 192.168.1.100 -s platen -m lineart # both
 ```
 
+Both overrides can also be changed while the shim runs: open
+`http://<server>:8080/` in any browser and tap the source or mode you want. The
+change applies to the next job — no restart, no second instance.
+
 With `-v` the log shows both what the client asked for and what was used:
 
 ```
 escl: body: ... <pwg:InputSource>Feeder</pwg:InputSource> ...
-escl: job 1: platen, lineart, 300dpi, 2480x3508 px
+escl: job 1: adf, lineart, 300dpi, 2480x3508 px
 ```
 
 **`-m` needs a PDF request.** The scanner only produces a JPEG stream in colour
@@ -243,10 +252,6 @@ mode; grayscale and line-art arrive as raw pixels, and this shim has no JPEG
 encoder by design. A mono capture is therefore returned as a PDF (correctly
 labelled `application/pdf`), so in ScanAble set the output format to **PDF** —
 with **JPEG** selected it will receive a PDF and may fail to display it.
-
-Both overrides are startup options, not per-request ones, so a client that
-genuinely switches source or mode needs the shim restarted (or two instances on
-different `-p` ports).
 
 ### 3.6 Install as a service
 

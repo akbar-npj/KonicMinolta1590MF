@@ -142,6 +142,7 @@ static escl_job *job_alloc(void) {
 typedef struct {
     char method[16];
     char path[512];
+    char query[256];
     char *body;
     size_t body_len;
 } http_req;
@@ -241,9 +242,11 @@ static int read_request(int fd, http_req *r) {
         memcpy(r->path, sp1 + 1, plen);
         r->path[plen] = '\0';
 
-        /* Drop any query string. */
+        /* Split off the query string: the eSCL routes compare the path
+         * exactly, and /set reads the query on its own. */
         char *q = strchr(r->path, '?');
         if (q) {
+            snprintf(r->query, sizeof(r->query), "%s", q + 1);
             *q = '\0';
         }
     }
@@ -728,6 +731,63 @@ static escl_job *current_job(void) {
 
 /* ---- routing ---------------------------------------------------------- */
 
+/* ---- control page ----------------------------------------------------- */
+
+/* A client with no source or colour selector leaves the user with nothing to
+ * tap, so the shim serves its own.  Both overrides are read per job, which
+ * makes them changeable at runtime -- no restart, no second instance. */
+static void control_page(int fd) {
+    sbuf s = { 0 };
+    const char *src = cfg_force_source < 0 ? "whatever the app asks for"
+                    : cfg_force_source ? "document feeder" : "flatbed";
+    const char *mode = cfg_force_mode < 0 ? "whatever the app asks for"
+                     : cfg_force_mode == KM_MODE_COLOR ? "colour"
+                     : cfg_force_mode == KM_MODE_GRAY ? "grayscale"
+                     : "black and white";
+    const char *on_src = cfg_force_source < 0 ? "" : " class='on'";
+    const char *on_src_platen = cfg_force_source == 0 ? " class='on'" : "";
+    const char *on_src_adf = cfg_force_source == 1 ? " class='on'" : "";
+    const char *on_mode = cfg_force_mode < 0 ? "" : " class='on'";
+    const char *on_la = cfg_force_mode == KM_MODE_LINEART ? " class='on'" : "";
+    const char *on_gray = cfg_force_mode == KM_MODE_GRAY ? " class='on'" : "";
+    const char *on_col = cfg_force_mode == KM_MODE_COLOR ? " class='on'" : "";
+
+    if (sb_printf(&s,
+            "<!doctype html><html><head><meta charset='utf-8'>"
+            "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+            "<title>pagepro 1590MF</title><style>"
+            "body{font:17px system-ui,sans-serif;margin:1.2em;max-width:30em}"
+            "a.b{display:block;padding:.8em 1em;margin:.35em 0;background:#eee;"
+            "border-radius:.6em;text-decoration:none;color:#111}"
+            "a.on{background:#222;color:#fff}"
+            "h3{margin:1.2em 0 .2em;font-size:.85em;text-transform:uppercase;"
+            "letter-spacing:.06em;color:#666}"
+            "</style></head><body>"
+            "<h2>pagepro 1590MF</h2>"
+            "<p>Scanning from <b>%s</b>, capturing <b>%s</b>.</p>"
+            "<h3>Source</h3>"
+            "<a class='b%s' href='/set?source=platen'>Flatbed</a>"
+            "<a class='b%s' href='/set?source=adf'>Document feeder</a>"
+            "<a class='b%s' href='/set?source=auto'>Follow the app</a>"
+            "<h3>Mode</h3>"
+            "<a class='b%s' href='/set?mode=lineart'>Black and white</a>"
+            "<a class='b%s' href='/set?mode=gray'>Grayscale</a>"
+            "<a class='b%s' href='/set?mode=colour'>Colour</a>"
+            "<a class='b%s' href='/set?mode=auto'>Follow the app</a>"
+            "<p><small>Changes apply to the next job. Black and white or "
+            "grayscale come back as PDF, so pick PDF in the scan app.</small>"
+            "</p></body></html>",
+            src, mode, on_src_platen, on_src_adf, on_src,
+            on_la, on_gray, on_col, on_mode) < 0) {
+        sb_free(&s);
+        respond_text(fd, 500, "Internal Server Error", "out of memory\n");
+        return;
+    }
+
+    respond(fd, 200, "OK", "text/html; charset=utf-8", s.data, s.len, NULL);
+    sb_free(&s);
+}
+
 static void handle_conn(int fd) {
     http_req req;
     sbuf doc;
@@ -845,12 +905,40 @@ static void handle_conn(int fd) {
         return;
     }
 
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/set") == 0) {
+        const char *q = req.query;
+
+        if (*q) {
+            if (strstr(q, "source=platen")) {
+                cfg_force_source = 0;
+            } else if (strstr(q, "source=adf")) {
+                cfg_force_source = 1;
+            } else if (strstr(q, "source=auto")) {
+                cfg_force_source = -1;
+            } else if (strstr(q, "mode=lineart")) {
+                cfg_force_mode = KM_MODE_LINEART;
+            } else if (strstr(q, "mode=gray")) {
+                cfg_force_mode = KM_MODE_GRAY;
+            } else if (strstr(q, "mode=colour")) {
+                cfg_force_mode = KM_MODE_COLOR;
+            } else if (strstr(q, "mode=auto")) {
+                cfg_force_mode = -1;
+            }
+            if (cfg_verbose) {
+                fprintf(stderr, "escl: override now source=%s mode=%s\n",
+                        cfg_force_source < 0 ? "app" :
+                        cfg_force_source ? "adf" : "platen",
+                        cfg_force_mode < 0 ? "app" :
+                        cfg_force_mode == KM_MODE_COLOR ? "colour" :
+                        cfg_force_mode == KM_MODE_GRAY ? "gray" : "lineart");
+            }
+        }
+        respond(fd, 303, "See Other", "text/plain", "", 0, "Location: /\r\n");
+        return;
+    }
+
     if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/") == 0) {
-        char msg[256];
-        snprintf(msg, sizeof(msg),
-                 "km1590mf eSCL shim %s\nscanner: %s:%d\n",
-                 SHIM_VERSION, cfg_scanner_host, cfg_scanner_port);
-        respond_text(fd, 200, "OK", msg);
+        control_page(fd);
         return;
     }
 
