@@ -666,9 +666,15 @@ static void status_xml(sbuf *s) {
                   "      <pwg:JobUuid>%s</pwg:JobUuid>\n"
                   "      <scan:Age>0</scan:Age>\n"
                   "      <pwg:ImagesCompleted>%d</pwg:ImagesCompleted>\n"
+                  /* Every job here yields exactly one document (batch mode
+                   * packs the whole feeder into it).  Clients that loop
+                   * ImagesToTransfer times over NextDocument otherwise wait
+                   * for a count that never arrives. */
+                  "      <pwg:ImagesToTransfer>%d</pwg:ImagesToTransfer>\n"
                   "      <pwg:JobState>%s</pwg:JobState>\n"
                   "    </scan:JobInfo>\n",
-                  j->id, j->uuid, j->pages, state_name(j->state));
+                  j->id, j->uuid, j->pages, j->finished ? 0 : 1,
+                  state_name(j->state));
     }
 
     sb_printf(s, "  </scan:Jobs>\n</scan:ScannerStatus>\n");
@@ -1072,6 +1078,20 @@ static void handle_conn(int fd) {
         return;
     }
 
+    /* Android clients built on OkHttp send "//eSCL/..." now and then; a
+     * doubled slash would miss every route below. */
+    {
+        char *d = req.path;
+
+        for (const char *s = req.path; *s; s++) {
+            if (*s == '/' && d > req.path && d[-1] == '/') {
+                continue;
+            }
+            *d++ = *s;
+        }
+        *d = '\0';
+    }
+
     if (*req.ua) {
         size_t o = 0;
 
@@ -1151,7 +1171,11 @@ static void handle_conn(int fd) {
                 j->p.source = (km_source)want;
             }
         }
-        j->state = JOB_PENDING;
+        /* The device starts scanning as soon as the job is accepted, so the
+         * job is Processing from here on.  Clients that poll ScannerStatus and
+         * only pull NextDocument once the job has left Pending would otherwise
+         * wait for a state that never comes. */
+        j->state = JOB_PROCESSING;
         active_job = (int)(j - jobs);
         if (cfg_verbose) {
             fprintf(stderr, "escl: job %d: %s, %s, %ddpi, %dx%d px\n", j->id,
