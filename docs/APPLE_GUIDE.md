@@ -220,9 +220,10 @@ Two caveats for third-party eSCL clients:
 Some clients send their own defaults whatever the user picked in the UI. Two
 cases seen in practice:
 
-- **OpenAirScan** offers a Flatbed/Feeder selector but posts `Feeder` even with
-  Flatbed chosen, so a page on the glass came out of the ADF (or, with an empty
-  feeder, failed as "no document").
+- **OpenAirScan** honours its Flatbed/Feeder selector and posts the chosen
+  source. An earlier version of this guide claimed it always posted `Feeder`;
+  that was a stale selection left in the app on the phone, not the app's
+  behaviour. It has no colour selector beyond the usual intent/mode list.
 - **ScanAble** has no colour-mode control at all. Its whole scan screen is DPI,
   content type (Auto/Text/Photo), output format and crop; every job is posted as
   `<scan:ColorMode>RGB24</scan:ColorMode>`, so scans are always colour.
@@ -230,11 +231,11 @@ cases seen in practice:
 **Per-app default.** ScanAble has no source selector — its scan screen is DPI,
 content type, format and crop — and it always posts `Platen`. The shim
 recognises it from the `User-Agent` and sends it to the feeder, which is the
-one thing it needs a default for (it is also the only client here that handles
-multi-page jobs). OpenAirScan keeps its own selection, so it still drives the
-glass or the feeder as you choose. An explicit `-s` or a tap on the control
-page overrides both. The control page shows the last `User-Agent` seen, which
-is how to confirm the matching works.
+one thing it needs a default for. OpenAirScan keeps its own selection, so it
+still drives the glass or the feeder as you choose, and `-b` gives it the
+multi-page PDF whenever the feeder is the source (§3.5, batch mode). An
+explicit `-s` or a tap on the control page overrides both. The control page
+shows the last `User-Agent` seen, which is how to confirm the matching works.
 
 To add another client, extend `client_defaults[]` in `escl/escl_shim.c` — one
 line, matched case-insensitively as a substring of the User-Agent.
@@ -327,6 +328,7 @@ Edit `ExecStart=` in the unit to match your printer address before enabling.
 | Flatbed, color, 300 dpi, JPEG | 2480×3507 baseline JPEG, 1.3 MB, colours correct |
 | ADF, grayscale, 300 dpi | 2 pages returned, then clean `404` |
 | ADF, 3 sheets, `-b`, ScanAble on iOS 26 | one 3-page PDF, 3.18 MB, one job |
+| ADF, 3 sheets, `-b`, OpenAirScan 3 on iOS 26 | one 3-page PDF, 3.18 MB, then `404` |
 | Flatbed, lineart, 600 dpi | 4.26 MB PDF, correct geometry |
 | Second `NextDocument` on a finished job | `404` |
 | `DELETE /eSCL/ScanJobs/N` | 200, job cancelled |
