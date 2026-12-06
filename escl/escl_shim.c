@@ -579,68 +579,61 @@ static void capabilities_xml(sbuf *s) {
               "  <pwg:MakeAndModel>KONICA MINOLTA pagepro 1590MF</pwg:MakeAndModel>\n"
               "  <scan:SerialNumber>KM1590MF</scan:SerialNumber>\n"
               "  <scan:UUID>%s</scan:UUID>\n"
-              "  <scan:AdminURI>http://%s:%d/</scan:AdminURI>\n"
-              "  <scan:ScannerCapabilities>\n"
-              "    <pwg:Version>2.63</pwg:Version>\n"
-              "    <pwg:MakeAndModel>KONICA MINOLTA pagepro 1590MF</pwg:MakeAndModel>\n"
-              "    <scan:SerialNumber>KM1590MF</scan:SerialNumber>\n"
-              "    <scan:UUID>%s</scan:UUID>\n",
-              cfg_uuid, cfg_hostname, cfg_listen_port, cfg_uuid);
+              "  <scan:AdminURI>http://%s:%d/</scan:AdminURI>\n",
+              cfg_uuid, cfg_hostname, cfg_listen_port);
 
     for (int pass = 0; pass < 2; pass++) {
         const char *open = pass == 0
-            ? "    <scan:Platen>\n      <scan:PlatenInputCaps>\n"
-            : "    <scan:Adf>\n      <scan:AdfSimplexInputCaps>\n";
+            ? "  <scan:Platen>\n    <scan:PlatenInputCaps>\n"
+            : "  <scan:ADF>\n    <scan:AdfSimplexInputCaps>\n";
         const char *close = pass == 0
-            ? "      </scan:PlatenInputCaps>\n    </scan:Platen>\n"
-            : "      </scan:AdfSimplexInputCaps>\n    </scan:Adf>\n";
+            ? "    </scan:PlatenInputCaps>\n  </scan:Platen>\n"
+            : "    </scan:AdfSimplexInputCaps>\n  </scan:ADF>\n";
 
         sb_printf(s, "%s", open);
         sb_printf(s,
-                  "        <scan:MinWidth>16</scan:MinWidth>\n"
-                  "        <scan:MaxWidth>2480</scan:MaxWidth>\n"
-                  "        <scan:MinHeight>16</scan:MinHeight>\n"
-                  "        <scan:MaxHeight>3507</scan:MaxHeight>\n"
-                  "        <scan:MaxScanRegions>1</scan:MaxScanRegions>\n"
-                  "        <scan:SettingProfiles>\n"
-                  "          <scan:SettingProfile>\n"
-                  "            <scan:ColorModes>\n"
-                  "              <scan:ColorMode>RGB24</scan:ColorMode>\n"
-                  "              <scan:ColorMode>Grayscale8</scan:ColorMode>\n"
-                  "              <scan:ColorMode>BlackAndWhite1</scan:ColorMode>\n"
-                  "            </scan:ColorModes>\n"
-                  "            <scan:DocumentFormats>\n"
-                  "              <pwg:DocumentFormat>application/pdf</pwg:DocumentFormat>\n"
-                  "              <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>\n"
-                  "            </scan:DocumentFormats>\n"
-                  "            <scan:SupportedResolutions>\n"
-                  "              <scan:DiscreteResolutions>\n");
+                  "      <scan:MinWidth>16</scan:MinWidth>\n"
+                  "      <scan:MaxWidth>2480</scan:MaxWidth>\n"
+                  "      <scan:MinHeight>16</scan:MinHeight>\n"
+                  "      <scan:MaxHeight>3507</scan:MaxHeight>\n"
+                  "      <scan:MaxScanRegions>1</scan:MaxScanRegions>\n"
+                  "      <scan:SettingProfiles>\n"
+                  "        <scan:SettingProfile>\n"
+                  "          <scan:ColorModes>\n"
+                  "            <scan:ColorMode>RGB24</scan:ColorMode>\n"
+                  "            <scan:ColorMode>Grayscale8</scan:ColorMode>\n"
+                  "            <scan:ColorMode>BlackAndWhite1</scan:ColorMode>\n"
+                  "          </scan:ColorModes>\n"
+                  "          <scan:DocumentFormats>\n"
+                  "            <pwg:DocumentFormat>application/pdf</pwg:DocumentFormat>\n"
+                  "            <pwg:DocumentFormat>image/jpeg</pwg:DocumentFormat>\n"
+                  "          </scan:DocumentFormats>\n"
+                  "          <scan:SupportedResolutions>\n"
+                  "            <scan:DiscreteResolutions>\n");
 
         for (size_t i = 0; i < sizeof(dpi) / sizeof(dpi[0]); i++) {
             sb_printf(s,
-                      "                <scan:DiscreteResolution>\n"
-                      "                  <scan:XResolution>%d</scan:XResolution>\n"
-                      "                  <scan:YResolution>%d</scan:YResolution>\n"
-                      "                </scan:DiscreteResolution>\n",
+                      "              <scan:DiscreteResolution>\n"
+                      "                <scan:XResolution>%d</scan:XResolution>\n"
+                      "                <scan:YResolution>%d</scan:YResolution>\n"
+                      "              </scan:DiscreteResolution>\n",
                       dpi[i], dpi[i]);
         }
 
         sb_printf(s,
-                  "              </scan:DiscreteResolutions>\n"
-                  "            </scan:SupportedResolutions>\n"
-                  "            <scan:ColorSpaces>\n"
-                  "              <scan:ColorSpace>sRGB</scan:ColorSpace>\n"
-                  "            </scan:ColorSpaces>\n"
-                  "          </scan:SettingProfile>\n"
-                  "        </scan:SettingProfiles>\n"
-                  "        <scan:MaxOpticalXResolution>600</scan:MaxOpticalXResolution>\n"
-                  "        <scan:MaxOpticalYResolution>600</scan:MaxOpticalYResolution>\n"
+                  "            </scan:DiscreteResolutions>\n"
+                  "          </scan:SupportedResolutions>\n"
+                  "          <scan:ColorSpaces>\n"
+                  "            <scan:ColorSpace>sRGB</scan:ColorSpace>\n"
+                  "          </scan:ColorSpaces>\n"
+                  "        </scan:SettingProfile>\n"
+                  "      </scan:SettingProfiles>\n"
+                  "      <scan:MaxOpticalXResolution>600</scan:MaxOpticalXResolution>\n"
+                  "      <scan:MaxOpticalYResolution>600</scan:MaxOpticalYResolution>\n"
                   "%s", close);
     }
 
-    sb_printf(s,
-              "  </scan:ScannerCapabilities>\n"
-              "</scan:ScannerCapabilities>\n");
+    sb_printf(s, "</scan:ScannerCapabilities>\n");
 }
 
 static void status_xml(sbuf *s) {
