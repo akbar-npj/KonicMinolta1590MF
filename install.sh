@@ -13,13 +13,20 @@ echo "======================================================================"
 echo "Konica Minolta pagepro 1590MF Series Open Source Driver Installer"
 echo "======================================================================"
 
-# 1. Build Printer Raster Filter
+# 1. Build Printer Raster Filter and SANE Backend
 echo ""
 echo "[1/5] Building native CUPS raster filter (rastertokm1590mf)..."
 cd "$SCRIPT_DIR/printer"
 make clean >/dev/null 2>&1 || true
 make
 echo "  -> rastertokm1590mf built successfully for $(uname -m)."
+
+echo ""
+echo "[1b/5] Building SANE scanner backend (libsane-km1590mf)..."
+cd "$SCRIPT_DIR/scanner"
+make clean >/dev/null 2>&1 || true
+make
+echo "  -> libsane-km1590mf.so.1.0.0 built successfully for $(uname -m)."
 
 # 2. Check / Install Filter
 echo ""
@@ -66,12 +73,55 @@ for dir in "${PPD_DIRS[@]}"; do
     echo "  -> Installed PPDs to $dir/"
 done
 
-# 4. Install Scanner Driver & udev Rules
+# 4. Install Scanner Driver, SANE Backend & udev Rules
 echo ""
-echo "[4/5] Installing Scanner Driver & USB Permissions..."
+echo "[4/5] Installing Scanner Driver, SANE Backend & USB Permissions..."
 $SUDO cp -f "$SCRIPT_DIR/scanner/km1590_scan.py" /usr/local/bin/km1590-scan
 $SUDO chmod 755 /usr/local/bin/km1590-scan
 echo "  -> Installed CLI scanner to /usr/local/bin/km1590-scan"
+
+SANE_DIRS=(
+    "/usr/lib64/sane"
+    "/usr/lib/sane"
+    "/usr/lib/aarch64-linux-gnu/sane"
+    "/usr/lib/x86_64-linux-gnu/sane"
+    "/usr/lib/arm-linux-gnueabihf/sane"
+    "/usr/lib/riscv64-linux-gnu/sane"
+)
+SANE_INSTALLED=0
+for dir in "${SANE_DIRS[@]}"; do
+    if [ -d "$dir" ]; then
+        $SUDO cp -f "$SCRIPT_DIR/scanner/libsane-km1590mf.so.1.0.0" "$dir/"
+        $SUDO ln -sf libsane-km1590mf.so.1.0.0 "$dir/libsane-km1590mf.so.1"
+        $SUDO ln -sf libsane-km1590mf.so.1.0.0 "$dir/libsane-km1590mf.so"
+        $SUDO chmod 755 "$dir/libsane-km1590mf.so.1.0.0"
+        echo "  -> Installed SANE backend to $dir/libsane-km1590mf.so.1"
+        SANE_INSTALLED=1
+    fi
+done
+
+if [ "$SANE_INSTALLED" -eq 0 ]; then
+    if [ -d /usr/lib64 ]; then
+        SANE_DIR=/usr/lib64/sane
+    else
+        SANE_DIR=/usr/lib/sane
+    fi
+    $SUDO mkdir -p "$SANE_DIR"
+    $SUDO cp -f "$SCRIPT_DIR/scanner/libsane-km1590mf.so.1.0.0" "$SANE_DIR/"
+    $SUDO ln -sf libsane-km1590mf.so.1.0.0 "$SANE_DIR/libsane-km1590mf.so.1"
+    $SUDO ln -sf libsane-km1590mf.so.1.0.0 "$SANE_DIR/libsane-km1590mf.so"
+    echo "  -> Created $SANE_DIR and installed the backend."
+fi
+
+# Enable the backend in SANE's dll.conf (idempotent)
+if [ -f /etc/sane.d/dll.conf ]; then
+    if ! grep -qx "km1590mf" /etc/sane.d/dll.conf; then
+        echo "km1590mf" | $SUDO tee -a /etc/sane.d/dll.conf >/dev/null
+        echo "  -> Enabled km1590mf in /etc/sane.d/dll.conf"
+    else
+        echo "  -> km1590mf already enabled in /etc/sane.d/dll.conf"
+    fi
+fi
 
 if [ -d "/etc/udev/rules.d" ]; then
     $SUDO cp -f "$SCRIPT_DIR/scanner/99-km1590mf.rules" /etc/udev/rules.d/99-km1590mf.rules
@@ -81,8 +131,12 @@ if [ -d "/etc/udev/rules.d" ]; then
 fi
 
 if [ -d "/etc/sane.d" ]; then
-    $SUDO cp -f "$SCRIPT_DIR/scanner/km1590mf.conf" /etc/sane.d/km1590mf.conf
-    echo "  -> Installed SANE config to /etc/sane.d/km1590mf.conf"
+    if [ ! -f /etc/sane.d/km1590mf.conf ]; then
+        $SUDO cp -f "$SCRIPT_DIR/scanner/km1590mf.conf" /etc/sane.d/km1590mf.conf
+        echo "  -> Installed /etc/sane.d/km1590mf.conf"
+    else
+        echo "  -> Keeping existing /etc/sane.d/km1590mf.conf"
+    fi
 fi
 
 # 5. Printer Queue & IPP Sharing Setup
@@ -128,9 +182,13 @@ echo "                - km-bizhub16.ppd"
 echo "                - km-bizhub15.ppd"
 echo ""
 echo "Scanner Driver:"
+echo "  SANE Backend: libsane-km1590mf.so.1 (enabled in /etc/sane.d/dll.conf)"
 echo "  CLI Utility:  km1590-scan"
-echo "  Try scanning: km1590-scan --mode color --output scan.pdf"
-echo "                km1590-scan --source adf --mode gray -o document.pdf"
+echo "  List devices: scanimage -L"
+echo "  Scan to PNG:  scanimage --format=png --resolution 300 --mode Color -o scan.png"
+echo "  Scan to PDF:  scanimage --format=pdf --resolution 300 --mode Color -o scan.pdf"
+echo "  ADF + gray:   scanimage --source ADF --mode Gray --resolution 300 -o doc.pdf"
+echo "  CLI fallback: km1590-scan --mode color --output scan.pdf"
 echo ""
 echo "IPP / AirPrint Network Sharing:"
 echo "  To share this printer across your network via IPP / AirPrint, run:"

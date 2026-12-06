@@ -30,12 +30,15 @@ def test_command_generation():
     assert b"D=SIN\n" in cmd, "Flatbed must use simplex"
     assert cmd.endswith(b"\x80"), "Command must end with 0x80"
 
-    # Test ADF B&W command
+    # Test ADF B&W command.  The paper source is selected by a separate
+    # ESC S command, so the scan command itself always uses D=SIN here.
     cmd_adf = dev.build_scan_command(resolution=600, mode="lineart", source="adf", brightness=60, contrast=40)
     assert b"R=600,600\n" in cmd_adf
     assert b"M=TEXT\n" in cmd_adf
     assert b"C=RLENGTH\n" in cmd_adf
-    assert b"D=ADF\n" in cmd_adf
+    assert b"D=SIN\n" in cmd_adf
+    assert dev.build_source_command("adf") == b"\x1bS\nADF\n\x80"
+    assert dev.build_source_command("flatbed") == b"\x1bS\nFB\n\x80"
     print("Test 2 Passed: Scan command strings verified.")
 
 if __name__ == "__main__":

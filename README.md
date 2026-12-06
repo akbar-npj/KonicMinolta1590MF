@@ -14,7 +14,7 @@ Official Konica Minolta Linux support for these printers was discontinued over a
 By analyzing the Windows driver INF files (`KBPRMB0A.INF`, `kbimm10a.inf`, `twpp1590mfu.ini`), driver DLLs (`brscndev.dll`, `brtwds.dll`), and Linux filters with binary analysis tools:
 1. **Brother OEM Engine**: The pagepro 1590MF and bizhub 16 are OEM rebrands of the **Brother MFC-7360N / DCP-7065DN** chassis, while the 1580MF and bizhub 15 correspond to the **DCP-7055** chassis.
 2. **Printer Raster Protocol**: Emits PJL job control followed by Brother 1030 run-length/delta-row raster compression (`\x1b*b1030m`) packaged into blocks of `%dw\x00<num_lines><data>`.
-3. **Scanner Wire Protocol**: The scanner operates on USB **Interface 1** (`MI_01`) using the Brother `brscan4` command set (`\x1bX\n...`), chunked framing (`0x81..0xC1`), PackBits decompression for B&W/Grayscale, and stream-wrapped JPEG decoding for 24-bit True Color.
+3. **Scanner Wire Protocol**: The scanner operates on USB **Interface 1** (`MI_01`) using the Brother `brscan4` command set, and the same command stream is also served over **TCP 54921** on networked models (after a `+OK 200` greeting). A vendor control request (`0xC0/0x01`) opens the USB session; `\x1bS` selects flatbed/ADF and `\x1bX\n\x80` advances to the next ADF sheet. Bulk IN records use a header byte below `0x80` (bits select pixel format and PackBits vs. raw), while `0x80`/`0x81`/`0x82` are page-boundary statuses and a bare `0x80`/`0xC2` with no data means the feeder is empty. (The `\x1bD` document-check command is unreliable on this model and is not used.) B&W/Grayscale use PackBits or raw scanlines; 24-bit color is a stream-wrapped JPEG. All of this was validated against the physical device over both USB and Ethernet, including multi-sheet ADF jobs.
 
 ---
 
@@ -112,12 +112,24 @@ km1590mf-driver/
 │   ├── km1590mf.drv              # CUPS driver compiler source
 │   └── Makefile                  # Build script
 ├── scanner/
-│   ├── km1590_scan.py            # Standalone scanner driver & CLI
+│   ├── km1590mf.c                # Native SANE backend (libusb transport)
+│   ├── km1590mf_proto.c/.h       # Command builder, PackBits, frame parser
+│   ├── km1590mf_sane.h           # Exported SANE entry points
+│   ├── sane/sane.h               # Vendored public-domain SANE API header
+│   ├── Makefile                  # Builds libsane-km1590mf.so
+│   ├── km1590_scan.py            # Standalone scanner CLI (no SANE needed)
 │   ├── 99-km1590mf.rules         # udev permissions rule
-│   └── km1590mf.conf             # SANE device configuration
+│   └── km1590mf.conf             # USB device ID list
 ├── tests/
 │   ├── test_raster_encoder.cc    # Unit tests for raster compression
-│   └── test_scanner_protocol.py  # Unit tests for PackBits and framing
+│   ├── test_scanner_protocol.py  # Unit tests for PackBits and framing
+│   ├── test_sane_proto.c         # SANE protocol helper tests
+│   ├── test_sane_abi.c           # dlopen + symbol/entry-point test
+│   ├── test_sane_scan.c          # Full scan path against a fake USB device
+│   ├── fake_libusb.c             # Scripted libusb stand-in for the above
+│   ├── make_raster.cc            # Synthetic CUPS raster generator
+│   ├── brdecode.cc               # Independent 1030 decoder (from brlaser)
+│   └── test_e2e.sh               # Raster -> 1030 -> raster round-trip test
 ├── install.sh                    # Automated one-click installer
 └── README.md
 ```
@@ -142,18 +154,22 @@ sudo ./build.sh install
 ### Requirements
 - **Build Tools**: `gcc` / `g++`, `make`, `ppdc` (CUPS PPD compiler)
 - **Printing**: `cups`, `libcups`
-- **Scanning**: `python3`, `python3-pyusb`, `python3-pillow`
+- **Scanning (SANE backend)**: `libusb1` development files, `libjpeg` development files
+  - Fedora/RHEL: `sudo dnf install libusb1-devel libjpeg-turbo-devel`
+  - Debian/Ubuntu: `sudo apt install libusb-1.0-0-dev libjpeg-dev`
+- **Scanner CLI (optional)**: `python3`, `python3-pyusb`, `python3-pillow`
 
 ### What build.sh Automates:
 1. Validates build tools and runtime dependencies.
 2. Compiles `rastertokm1590mf` natively for your CPU architecture (`aarch64`, `x86_64`, `armhf`).
 3. Compiles PPD printer descriptions from `printer/km1590mf.drv` with `ppdc` and validates them with `cupstestppd`.
-4. Executes the automated test suite (`test_raster_encoder` and `test_scanner_protocol.py`).
-5. With `install` or `--install`:
-   - Installs the filter into `/usr/lib/cups/filter/` and `/usr/libexec/cups/filter/`.
-   - Installs the PPD files into `/usr/share/cups/model/km/`.
+4. Compiles the SANE backend `libsane-km1590mf.so` for the host architecture.
+5. Executes the automated test suite (raster encoder, end-to-end round-trip, scanner protocol, SANE protocol, ABI, fake-device scan path, and dll-loader tests).
+6. With `install` or `--install`:
+   - Installs the CUPS filter and PPD files.
+   - Installs `libsane-km1590mf.so` into the SANE backend directory and enables it in `/etc/sane.d/dll.conf`.
    - Installs `km1590-scan` CLI utility to `/usr/local/bin/`.
-   - Configures `/etc/udev/rules.d/` permissions and SANE configuration.
+   - Configures `/etc/udev/rules.d/` permissions.
    - Automatically detects connected devices and configures the CUPS queue.
 
 ---
@@ -180,7 +196,72 @@ lp -d KM_pagepro_1590MF -o InputSlot=Tray1 -o Resolution=1200dpi photo.pdf
 ```
 
 ### Scanning
-Use the `km1590-scan` CLI utility:
+
+#### Standard SANE tools (recommended)
+After `sudo ./build.sh install`, the backend is enabled in `/etc/sane.d/dll.conf`:
+
+```bash
+# List detected scanners
+scanimage -L
+
+# Color scan at 300 DPI to PNG
+scanimage --format=png --resolution 300 --mode Color -o scan.png
+
+# Grayscale scan to PDF
+scanimage --format=pdf --resolution 300 --mode Gray -o scan.pdf
+
+# Line art (1-bit) at 600 DPI
+scanimage --format=png --resolution 600 --mode Lineart -o text.png
+
+# Multi-page ADF scan to a multi-page PDF
+scanimage --source ADF --mode Color --resolution 300 --batch=page-%03d.png
+img2pdf page-*.png -o document.pdf
+
+# Restrict the scan area (millimetres): tl-x/tl-y/br-x/br-y
+scanimage --mode Color -x 210 -y 297 -o full-page.png
+```
+
+The backend exposes `mode` (Color/Gray/Lineart), `resolution`
+(100/150/200/300/600 DPI), `source` (Flatbed/ADF), `brightness`, `contrast`,
+`tl-x`, `tl-y`, `br-x`, `br-y` and `preview`. Color pages are decoded from the
+scanner's JPEG stream to RGB with libjpeg; grayscale and line art use the
+scanner's PackBits stream directly.
+
+Any SANE frontend works, e.g. `xsane`, `simple-scan`, `gscan2pdf`, or
+`scanimage`.
+
+#### Network scanning (Ethernet / Wi-Fi)
+The backend speaks the same brscan4 protocol over TCP port **54921**, so a
+networked pagepro 1590MF scans without a USB cable. Add the printer's address
+to `/etc/sane.d/km1590mf.conf` (hostnames are accepted):
+
+```text
+net 192.168.1.100
+# net KonikaPrinter:54921
+```
+
+Then the device appears alongside the USB one:
+
+```bash
+scanimage -L
+# device `km1590mf:libusb:001:017' is a KONICA MINOLTA pagepro 1590MF ...
+# device `km1590mf:tcp:192.168.1.100' is a KONICA MINOLTA pagepro 1590MF (network) ...
+
+scanimage -d 'km1590mf:tcp:192.168.1.100' --mode Color --resolution 300 -o net-scan.png
+scanimage -d 'km1590mf:tcp:192.168.1.100' --source ADF --batch=page-%03d.png
+```
+
+The network transport is identical to USB after a one-line `+OK 200` greeting;
+flatbed, ADF, multi-page and empty-feeder detection all behave the same. You can
+also point the backend at a host temporarily without editing the config:
+
+```bash
+KM1590MF_NET=192.168.1.100 scanimage -L
+```
+
+#### Standalone CLI (no SANE required)
+`km1590-scan` talks to the scanner directly over libusb and is useful on
+systems without SANE:
 
 ```bash
 # Scan a single page from flatbed in full color (300 DPI) to PDF
@@ -213,20 +294,74 @@ With the reverse-engineered source code in this repository, you can print and sc
 
 ## 9. Testing & Verification
 
-Run the included unit test suites:
+Run the included test suites:
 ```bash
-# Test printer raster compression and block framing
+# Unit tests: raster compression and block framing
 g++ -std=c++11 -O2 -Iprinter/src \
     tests/test_raster_encoder.cc \
     printer/src/line.cc -o test_raster
 ./test_raster
 
-# Test scanner protocol framing and PackBits decompression
+# Unit tests: scanner protocol framing and PackBits decompression
 python3 tests/test_scanner_protocol.py
+
+# End-to-end: CUPS raster -> filter -> independent 1030 decoder -> bitmap
+./tests/test_e2e.sh
+
+# SANE protocol helpers (command bytes, PackBits, frame parser)
+gcc -O2 -Iscanner tests/test_sane_proto.c scanner/km1590mf_proto.c -o test_sane_proto
+./test_sane_proto
+
+# SANE backend ABI (dlopen + all 13 entry points)
+gcc -O2 -Iscanner tests/test_sane_abi.c -ldl -o test_sane_abi
+./test_sane_abi scanner/libsane-km1590mf.so.1
+
+# Full scan path against a scripted fake USB device (mono, color JPEG, ADF)
+gcc -O2 -Iscanner -I/usr/include/libusb-1.0 \
+    tests/test_sane_scan.c tests/fake_libusb.c \
+    scanner/km1590mf.c scanner/km1590mf_proto.c -ljpeg -o test_sane_scan
+./test_sane_scan
+
+# SANE dll loader integration (no system install required)
+./tests/test_sane_load.sh
 ```
+
+`test_e2e.sh` feeds a synthetic 1-bit CUPS raster through the real
+`rastertokm1590mf` filter, decodes the resulting Brother 1030 stream with an
+independent decoder, and asserts the bitmap is reproduced byte-for-byte. This
+validates the encoder, block framing and PJL wrapping on the host architecture
+(including aarch64) without needing the physical printer.
+
+`test_sane_scan.c` replaces libusb with a scripted fake device and drives the
+real backend through `sane_open` → `sane_start` → `sane_read`, checking the
+command bytes, PackBits line reconstruction, JPEG color decoding, chunked
+reads, multi-page ADF (next-page command) and ADF-empty
+(`SANE_STATUS_NO_DOCS`) handling.
+
+### Scanner integration status
+The native SANE backend is complete and **verified on a physical pagepro
+1590MF over both USB and Ethernet**. `scanimage -L` lists the USB device and
+any configured network device; line-art, grayscale and color scans all produce
+correct images at 100–600 DPI; multi-sheet ADF jobs scan every sheet and stop
+cleanly when the feeder empties. The standalone `km1590-scan` CLI was validated
+on the same hardware. The automated tests use a scripted fake USB transport so
+they can run in CI without a scanner.
 
 ---
 
-## 10. License
+## 10. License & Attribution
 
 This open source driver suite is released under the **GNU General Public License v2 (GPL-2.0)**.
+
+The printer filter (`printer/src/line.cc`, `block.h`, `job.cc`, `job.h`,
+`rastertokm1590mf.cc`) is derived from **brlaser** by Peter De Wachter
+(https://github.com/pdewacht/brlaser), also GPL-2.0. The original copyright
+notices are retained in each source file. The 1030 raster encoder, PJL framing
+and CUPS filter structure are brlaser's work; this project adapts them to the
+Konica Minolta pagepro 1590MF / 1580MF / bizhub 15 / 16 device IDs, PPDs and
+scanner protocol.
+
+The SANE backend (`scanner/km1590mf.c`, `km1590mf_proto.c`) is original work
+based on the reverse-engineered BRTWAIN protocol. It links against
+libusb-1.0 (LGPL-2.1) and libjpeg (IJG license). `scanner/sane/sane.h` is the
+public-domain SANE API header, included verbatim from sane-backends.

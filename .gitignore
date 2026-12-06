@@ -10,6 +10,12 @@ bizhub15_16_pp1580MF_1590MF_Win/
 *.o
 printer/rastertokm1590mf
 tests/test_raster_encoder
+tests/test_sane_proto
+tests/test_sane_abi
+tests/test_sane_scan
+tests/brdecode
+tests/make_raster
+scanner/libsane-km1590mf.so*
 test_raster
 
 # Python bytecode and caches

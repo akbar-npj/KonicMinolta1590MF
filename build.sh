@@ -36,7 +36,7 @@ Options:
 Examples:
   ./build.sh            Build raster filter and compile PPDs
   sudo ./build.sh install
-                        Build everything and install to CUPS & SANE
+                        Build everything and install to CUPS
   ./build.sh --test     Run test suite
 EOF
 }
@@ -68,7 +68,11 @@ done
 if [ "$DO_CLEAN" -eq 1 ]; then
     echo -e "${YELLOW}==> Cleaning build artifacts...${NC}"
     make -C "$SCRIPT_DIR/printer" clean >/dev/null 2>&1 || true
+    make -C "$SCRIPT_DIR/scanner" clean >/dev/null 2>&1 || true
     rm -f "$SCRIPT_DIR/tests/test_raster_encoder"
+    rm -f "$SCRIPT_DIR/tests/test_sane_proto" "$SCRIPT_DIR/tests/test_sane_abi"
+    rm -f "$SCRIPT_DIR/tests/test_sane_scan"
+    rm -f "$SCRIPT_DIR/tests/brdecode" "$SCRIPT_DIR/tests/make_raster"
     rm -rf "$SCRIPT_DIR/scanner/__pycache__" "$SCRIPT_DIR/tests/__pycache__"
     echo -e "${GREEN}==> Clean complete.${NC}"
     exit 0
@@ -130,6 +134,24 @@ if [ "$PYTHON_MISSING" -eq 0 ]; then
 else
     echo -e "  ${YELLOW}!${NC} Scanner tool requires python3-pyusb and python3-pillow at runtime."
 fi
+
+# SANE backend build dependencies (libusb + libjpeg)
+BACKEND_DEPS_OK=1
+if ! pkg-config --exists libusb-1.0 2>/dev/null; then
+    echo -e "${YELLOW}Notice: libusb-1.0 development files not found; SANE backend will be skipped.${NC}"
+    echo -e "  Fedora/RHEL: sudo dnf install libusb1-devel"
+    echo -e "  Debian/Ubuntu: sudo apt install libusb-1.0-0-dev"
+    BACKEND_DEPS_OK=0
+fi
+if ! pkg-config --exists libjpeg 2>/dev/null && [ ! -f /usr/include/jpeglib.h ]; then
+    echo -e "${YELLOW}Notice: libjpeg development files not found; SANE backend will be skipped.${NC}"
+    echo -e "  Fedora/RHEL: sudo dnf install libjpeg-turbo-devel"
+    echo -e "  Debian/Ubuntu: sudo apt install libjpeg-dev"
+    BACKEND_DEPS_OK=0
+fi
+if [ "$BACKEND_DEPS_OK" -eq 1 ]; then
+    echo -e "  ${GREEN}✓${NC} SANE backend dependencies (libusb-1.0, libjpeg) verified."
+fi
 echo ""
 
 # 2. Compile Native CUPS Raster Filter
@@ -157,6 +179,15 @@ if [ "$ONLY_TEST" -eq 0 ]; then
         done
     fi
     echo ""
+
+    if [ "$BACKEND_DEPS_OK" -eq 1 ]; then
+        echo -e "${YELLOW}[2c/4] Compiling SANE scanner backend (libsane-km1590mf)...${NC}"
+        make -C "$SCRIPT_DIR/scanner" clean >/dev/null 2>&1 || true
+        make -C "$SCRIPT_DIR/scanner"
+        echo -e "  ${GREEN}✓${NC} Backend built: ${CYAN}$SCRIPT_DIR/scanner/libsane-km1590mf.so.1.0.0${NC}"
+        file "$SCRIPT_DIR/scanner/libsane-km1590mf.so.1.0.0"
+        echo ""
+    fi
 fi
 
 # 3. Run Test Suite
@@ -174,6 +205,46 @@ echo -e "    ${GREEN}✓${NC} C++ raster tests passed."
 echo -e "  Running Python scanner protocol tests..."
 python3 "$SCRIPT_DIR/tests/test_scanner_protocol.py"
 echo -e "    ${GREEN}✓${NC} Python scanner protocol tests passed."
+
+echo -e "  Running end-to-end raster round-trip test..."
+bash "$SCRIPT_DIR/tests/test_e2e.sh"
+echo -e "    ${GREEN}✓${NC} Raster -> 1030 -> raster round-trip is lossless."
+
+if [ "$BACKEND_DEPS_OK" -eq 1 ]; then
+    if [ ! -f "$SCRIPT_DIR/scanner/libsane-km1590mf.so.1" ]; then
+        make -C "$SCRIPT_DIR/scanner" >/dev/null
+    fi
+
+    echo -e "  Running SANE protocol tests..."
+    ${CC:-gcc} -O2 -Wall -Wextra -I"$SCRIPT_DIR/scanner" \
+        "$SCRIPT_DIR/tests/test_sane_proto.c" \
+        "$SCRIPT_DIR/scanner/km1590mf_proto.c" \
+        -o "$SCRIPT_DIR/tests/test_sane_proto"
+    "$SCRIPT_DIR/tests/test_sane_proto"
+    echo -e "    ${GREEN}✓${NC} SANE protocol tests passed."
+
+    echo -e "  Running SANE backend ABI test..."
+    ${CC:-gcc} -O2 -Wall -Wextra -I"$SCRIPT_DIR/scanner" \
+        "$SCRIPT_DIR/tests/test_sane_abi.c" -ldl \
+        -o "$SCRIPT_DIR/tests/test_sane_abi"
+    "$SCRIPT_DIR/tests/test_sane_abi" "$SCRIPT_DIR/scanner/libsane-km1590mf.so.1"
+    echo -e "    ${GREEN}✓${NC} SANE backend ABI test passed."
+
+    echo -e "  Running SANE fake-device scan-path test..."
+    ${CC:-gcc} -O2 -Wall -Wextra -I"$SCRIPT_DIR/scanner" \
+        $(pkg-config --cflags libusb-1.0 2>/dev/null) \
+        "$SCRIPT_DIR/tests/test_sane_scan.c" \
+        "$SCRIPT_DIR/tests/fake_libusb.c" \
+        "$SCRIPT_DIR/scanner/km1590mf.c" \
+        "$SCRIPT_DIR/scanner/km1590mf_proto.c" \
+        -ljpeg -o "$SCRIPT_DIR/tests/test_sane_scan"
+    "$SCRIPT_DIR/tests/test_sane_scan"
+    echo -e "    ${GREEN}✓${NC} SANE scan-path test passed."
+
+    echo -e "  Running SANE dll loader test..."
+    bash "$SCRIPT_DIR/tests/test_sane_load.sh"
+    echo -e "    ${GREEN}✓${NC} SANE dll loader test passed."
+fi
 echo ""
 
 # 4. Installation
@@ -193,10 +264,13 @@ if [ "$DO_INSTALL" -eq 1 ]; then
 else
     echo -e "${YELLOW}[4/4] Build and verification finished successfully!${NC}"
     echo ""
-    echo -e "${GREEN}To install the driver to CUPS and SANE, run:${NC}"
+    echo -e "${GREEN}To install the printer driver (CUPS) and scanner backend (SANE), run:${NC}"
     echo -e "  ${CYAN}sudo ./build.sh install${NC}"
     echo ""
-    echo -e "${GREEN}To run the standalone scanner CLI directly:${NC}"
+    echo -e "${GREEN}After installation, list scanners with:${NC}"
+    echo -e "  ${CYAN}scanimage -L${NC}"
+    echo ""
+    echo -e "${GREEN}To run the standalone scanner CLI without installing:${NC}"
     echo -e "  ${CYAN}./scanner/km1590_scan.py --mode color -o scan.pdf${NC}"
 fi
 echo -e "${BLUE}======================================================================${NC}"

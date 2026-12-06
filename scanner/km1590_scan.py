@@ -91,6 +91,8 @@ class KMScannerDevice:
         self.ep_out = None
         self.ep_in = None
         self.interface = None
+        self.session_open = False
+        self._rx = bytearray()
 
     @classmethod
     def find_devices(cls) -> List["KMScannerDevice"]:
@@ -114,23 +116,19 @@ class KMScannerDevice:
             self.dev = devs[0].dev
             self.info = devs[0].info
 
-        # Detach kernel driver on interface 1 if attached
+        # Interface 0 (printer, held by usblp) prevents set_configuration() from
+        # succeeding with EBUSY; interfaces 1/2 are free, so claim directly.
         try:
             if self.dev.is_kernel_driver_active(SCANNER_INTERFACE_NUMBER):
                 self.dev.detach_kernel_driver(SCANNER_INTERFACE_NUMBER)
         except (usb.core.USBError, NotImplementedError):
             pass
 
-        # Set configuration
-        try:
-            self.dev.set_configuration()
-        except usb.core.USBError:
-            pass
-
         # Claim scanner interface (Interface 1)
         usb.util.claim_interface(self.dev, SCANNER_INTERFACE_NUMBER)
 
-        # Find Bulk IN and Bulk OUT endpoints on Interface 1
+        # Find Bulk IN and Bulk OUT endpoints on Interface 1.  Note: the
+        # endpoint type lives in bmAttributes, not in bEndpointAddress.
         cfg = self.dev.get_active_configuration()
         intf = None
         for i in cfg:
@@ -144,7 +142,7 @@ class KMScannerDevice:
         self.interface = intf
         for ep in intf:
             ep_dir = usb.util.endpoint_direction(ep.bEndpointAddress)
-            ep_type = usb.util.endpoint_type(ep.bEndpointAddress)
+            ep_type = ep.bmAttributes & 0x03
             if ep_type == usb.util.ENDPOINT_TYPE_BULK:
                 if ep_dir == usb.util.ENDPOINT_IN:
                     self.ep_in = ep
@@ -154,8 +152,22 @@ class KMScannerDevice:
         if not self.ep_in or not self.ep_out:
             raise RuntimeError("Could not find Bulk IN and OUT endpoints on scanner interface.")
 
+        # Open a scanner session.  Without this vendor request the firmware
+        # accepts bulk commands but never streams any scan data.
+        reply = self.dev.ctrl_transfer(0xC0, 0x01, 0x0002, 0, 5, timeout=2000)
+        if len(reply) != 5 or reply[0] != 5 or reply[2] != 0x01:
+            raise RuntimeError(f"Scanner did not accept OPEN (reply {bytes(reply).hex()}).")
+        self.session_open = True
+
     def close(self):
         if self.dev:
+            if getattr(self, "session_open", False):
+                try:
+                    self.dev.ctrl_transfer(0xC0, 0x02, 0x0002, 0, 5, timeout=2000)
+                except Exception:
+                    pass
+                self.session_open = False
+                time.sleep(0.2)
             try:
                 usb.util.release_interface(self.dev, SCANNER_INTERFACE_NUMBER)
             except Exception:
@@ -208,15 +220,39 @@ class KMScannerDevice:
         h = height_dots if height_dots else int(resolution * 11.69)
         cmd.extend(f"A=0,0,{w},{h}\n".encode("ascii"))
 
-        # Document source
-        if source.lower() == "adf":
-            cmd.extend(b"D=ADF\n")
-        else:
-            cmd.extend(b"D=SIN\n")
+        # Document source.  D= selects simplex/duplex output; the physical
+        # source is chosen by a separate ESC S command (see build_source_command).
+        cmd.extend(b"D=SIN\n")
 
         # Terminator
         cmd.extend(b"\x80")
         return bytes(cmd)
+
+    @staticmethod
+    def build_source_command(source: str) -> bytes:
+        body = b"\x1bS\nADF\n" if source.lower() == "adf" else b"\x1bS\nFB\n"
+        return body + b"\x80"
+
+    def _wait_status_byte(self, timeout_ms: int) -> Optional[int]:
+        """Return the next status byte, tolerating zero-length reads (which the
+        scanner emits while the lamp/motor spin up)."""
+        deadline = time.time() + timeout_ms / 1000.0
+        while time.time() < deadline:
+            if self._rx:
+                return self._rx[0]
+            try:
+                data = self.ep_in.read(4096, timeout=200)
+            except usb.core.USBError as e:
+                if "timed out" in str(e).lower():
+                    continue
+                raise
+            if data:
+                self._rx.extend(data)
+                return self._rx[0]
+        return None
+
+    def _write_command(self, cmd: bytes):
+        self.ep_out.write(cmd, timeout=5000)
 
     def scan_page(
         self,
@@ -230,7 +266,15 @@ class KMScannerDevice:
         if Image is None:
             raise RuntimeError("Pillow library is not installed. Run: pip install Pillow")
 
+        is_color = mode.lower() in ("color", "rgb", "truecolor")
+        is_gray = mode.lower() in ("gray", "grayscale", "gray256")
+
         if page_num == 1:
+            self._rx = bytearray()
+            # Select the paper source, then discard its 0x80 acknowledgement.
+            self._write_command(self.build_source_command(source))
+            if self._wait_status_byte(3000) is not None:
+                del self._rx[:1]
             cmd = self.build_scan_command(
                 resolution=resolution,
                 mode=mode,
@@ -239,97 +283,113 @@ class KMScannerDevice:
                 contrast=contrast,
             )
         else:
-            # Next page command for ADF
+            # Next-page command for the ADF.  An empty feeder answers with a
+            # bare 0x80/0xC2 and no data, which yields no rows below.
             cmd = b"\x1bX\n\x80"
 
-        # Send scan start command
-        self.ep_out.write(cmd, timeout=5000)
-
-        # Allow mechanical movement initialization
-        time.sleep(0.5)
-
-        # Read response data stream
-        is_color = mode.lower() in ("color", "rgb", "truecolor")
-        is_gray = mode.lower() in ("gray", "grayscale", "gray256")
-        is_bw = not (is_color or is_gray)
+        self._write_command(cmd)
 
         jpeg_buffer = io.BytesIO() if is_color else None
         pixel_rows = [] if not is_color else None
 
-        line_width_pixels = int(resolution * 8.27)
-        bytes_per_line = (line_width_pixels + 7) // 8 if is_bw else line_width_pixels
+        width_pixels = int(resolution * 8.27)
+        if is_color:
+            bytes_per_line = width_pixels * 3
+        elif is_gray:
+            bytes_per_line = width_pixels
+        else:
+            bytes_per_line = (width_pixels + 7) // 8
+
+        read_buf = self._rx
+        self._rx = bytearray()
 
         stream_ended = False
-        empty_reads = 0
-        read_buf = bytearray()
-
         while not stream_ended:
             try:
-                data = self.ep_in.read(32768, timeout=6000)
-                if not data:
-                    empty_reads += 1
-                    if empty_reads > 5:
-                        break
-                    continue
-                empty_reads = 0
-                read_buf.extend(data)
+                data = self.ep_in.read(32768, timeout=1000)
             except usb.core.USBError as e:
-                # Timeout may signify scan end
                 if "timed out" in str(e).lower():
+                    # Zero-data stretches are normal while the scanner warms
+                    # up; only give up once we already have a complete page.
                     if len(read_buf) == 0:
                         break
-                else:
-                    raise
+                    continue
+                raise
+            if data:
+                read_buf.extend(data)
 
-            # Parse brscan4 frames from read_buf
             idx = 0
             while idx < len(read_buf):
                 header = read_buf[idx]
 
-                # Status / boundary byte
-                if header == 0x80 or header > 0xC1:
+                if header == 0x80:
+                    # End of page, or the empty-feeder reply to a scan command.
                     idx += 1
-                    if header == 0x80:
-                        stream_ended = True
+                    stream_ended = True
+                    break
+
+                if header == 0xC2:
+                    # Feeder holds no document.
+                    idx += 1
+                    stream_ended = True
+                    break
+
+                if header == 0x81 or header == 0x82:
+                    # End of page.  0x82 is followed by a small descriptor
+                    # record [len:2 LE][len bytes], observed as
+                    # 03 00 <page:2 LE> 84; skip it so the next page stays
+                    # aligned.
+                    if len(read_buf) - idx < 3:
                         break
-                    elif header == 0x82: # ADF empty / paper end
-                        stream_ended = True
-                        break
+                    wl = read_buf[idx + 1] | (read_buf[idx + 2] << 8)
+                    if 1 <= wl <= 64:
+                        if len(read_buf) - idx < 3 + wl:
+                            break
+                        idx += 3 + wl
+                    else:
+                        idx += 1
+                    stream_ended = True
+                    break
+
+                if header >= 0x80:
+                    idx += 1
                     continue
 
-                # Data frame: 0x81..0xC1
-                # Format: [header][wrapper_len:2 LE][wrapper:wrapper_len][payload_len:2 LE][payload:payload_len]
+                # Data record:
+                # [header][wrapper_len:2][wrapper][payload_len:2][payload]
                 if idx + 3 > len(read_buf):
                     break
-
                 wrapper_len = read_buf[idx + 1] | (read_buf[idx + 2] << 8)
-                payload_hdr_offset = idx + 3 + wrapper_len
-                if payload_hdr_offset + 2 > len(read_buf):
+                if wrapper_len > 4096:
+                    idx += 1
+                    continue
+                payload_hdr = idx + 3 + wrapper_len
+                if payload_hdr + 2 > len(read_buf):
+                    break
+                payload_len = read_buf[payload_hdr] | (read_buf[payload_hdr + 1] << 8)
+                total = payload_hdr + 2 + payload_len
+                if total > len(read_buf):
                     break
 
-                payload_len = read_buf[payload_hdr_offset] | (read_buf[payload_hdr_offset + 1] << 8)
-                payload_offset = payload_hdr_offset + 2
-                total_record_len = payload_offset + payload_len - idx
-
-                if idx + total_record_len > len(read_buf):
-                    # Incomplete record in buffer, wait for more USB data
-                    break
-
-                payload = bytes(read_buf[payload_offset : payload_offset + payload_len])
-                idx += total_record_len
+                payload = bytes(read_buf[payload_hdr + 2:total])
+                idx = total
 
                 if is_color:
-                    # Color mode: JPEG stream chunk
                     jpeg_buffer.write(payload)
                 else:
-                    # Mono / Gray mode: PackBits compressed line
-                    decomp = decompress_packbits(payload, bytes_per_line)
-                    pixel_rows.append(decomp)
+                    if (header & 0x03) == 0x02:
+                        row = decompress_packbits(payload, bytes_per_line)
+                    else:
+                        row = payload[:bytes_per_line]
+                    if len(row) < bytes_per_line:
+                        row = row + b"\x00" * (bytes_per_line - len(row))
+                    pixel_rows.append(row)
 
-            # Keep unparsed residue in buffer
-            read_buf = read_buf[idx:]
+            del read_buf[:idx]
 
-        # Construct image
+        # Keep any bytes already pipelined for the next ADF page.
+        self._rx = read_buf
+
         if is_color:
             jpeg_bytes = jpeg_buffer.getvalue()
             if len(jpeg_bytes) < 100:
@@ -343,13 +403,12 @@ class KMScannerDevice:
         else:
             if not pixel_rows:
                 return None
-            height = len(pixel_rows)
             raw_data = b"".join(pixel_rows)
             if is_gray:
-                img = Image.frombytes("L", (line_width_pixels, height), raw_data)
-            else:
-                img = Image.frombytes("1", (line_width_pixels, height), raw_data)
-            return img
+                return Image.frombytes("L", (width_pixels, len(pixel_rows)), raw_data)
+            # The scanner sends 1 = black, but PIL's "1" mode uses 1 = white.
+            inverted = bytes(b ^ 0xFF for b in raw_data)
+            return Image.frombytes("1", (width_pixels, len(pixel_rows)), inverted)
 
 
 def main():

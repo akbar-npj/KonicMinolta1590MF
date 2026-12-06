@@ -101,6 +101,30 @@ sudo lpadmin -p KM_pagepro_1590MF -o printer-is-shared=true
 ```
 The Linux machine running CUPS advertises the printer via mDNS / DNS-SD (Avahi / Bonjour) as a full IPP Everywhere device. Clients print driverless PDF to CUPS, and CUPS transparently handles the rasterization.
 
+### 3.5 Network Scanning (brscan over TCP)
+The same MFP exposes its scanner on **TCP 54921** through the embedded print
+server, so no USB cable is required. The protocol is the brscan4 command set
+already documented above; only the transport changes.
+
+- On connect the device sends the greeting `+OK 200\r\n`. The client must read
+  and verify it before sending anything.
+- Command bytes are written **verbatim** to the socket (`brother_devaccs.c`
+  calls `write_device_net()` directly for the network path), and scan data is
+  read from the same socket. There is no extra length prefix or framing.
+- Status bytes and record framing are identical to USB: data headers below
+  `0x80`, `0x82` at the end of each fed page (followed by
+  `03 00 <page:2 LE> 84`), and a bare `0x80` with **no data** when the feeder
+  is empty.
+- The USB vendor control requests (`0xC0/0x01`, `0xC0/0x02`) do not exist on
+  the network transport; the TCP connection itself is the session.
+
+This was confirmed against the physical device: flatbed line-art/gray/color,
+and a three-sheet ADF job followed by a clean empty-feeder stop.
+
+The backend names these devices `tcp:<host>[:port]`, configured with `net`
+lines in `/etc/sane.d/km1590mf.conf` (or the `KM1590MF_NET` environment
+variable). `scanimage -L` then shows `km1590mf:tcp:192.168.1.100`.
+
 ---
 
 ## 4. Reverse Engineering with REA MCP (Ghidra Decompiler)
@@ -150,7 +174,7 @@ Print data is divided into blocks of raster lines formatted as:
    - **Repeat Run**: `(0x80 | (min(offset, 3) << 5) | min(count - 2, 31))` followed by overflow bytes and the repeated byte value.
 3. **Page Termination**: Each page finishes with the escape sequence `1030M\f` followed by `@PJL EOJ`.
 
-This logic was faithfully implemented in C++11 inside [`printer/src/line.cc`](../printer/src/line.cc) and [`printer/src/block.h`](../printer/src/block.h).
+This logic was faithfully implemented in C++11 inside [`printer/src/line.cc`](../printer/src/line.cc) and [`printer/src/block.h`](../printer/src/block.h). Those files, along with `job.cc` and the CUPS filter, are derived from the GPL-2.0 **brlaser** driver by Peter De Wachter; the original copyright notices are retained.
 
 ---
 
@@ -158,6 +182,38 @@ This logic was faithfully implemented in C++11 inside [`printer/src/line.cc`](..
 
 Opening `extracted/win64/brscndev.dll` in REA, we searched for procedures matching `SendScanStartCommand`. Ghidra located the implementation at `0x10004960`:
 `CScanDevIf::SendScanStartCommand(CScanDevIf *this, tagSCANCMDPARAM *param_1)`
+
+#### Session Open / Close (vendor control transfers)
+Before any scan data flows, the host must open a scanner session with a
+vendor-specific control request. Without it the firmware happily accepts the
+bulk OUT command but never returns a single byte on bulk IN (every read just
+times out). This matches `OpenDevice()` / `CloseDevice()` in Brother's
+`libsane-brother` and is confirmed on real hardware:
+
+| Direction | `bmRequestType` | `bRequest` | `wValue` | `wIndex` | Data |
+|---|---|---|---|---|---|
+| IN | `0xC0` | `0x01` (open) | `0x0002` (scanner) | 0 | 5 bytes |
+| IN | `0xC0` | `0x02` (close) | `0x0002` | 0 | 5 bytes |
+
+A successful open returns `05 10 01 02 00` (length, descriptor type, request,
+command). The close reply is `05 10 02 02 00`. The firmware needs a short pause
+after close before the next session, otherwise the following open can hang.
+
+#### Source selection and ADF presence
+The paper source is *not* the `D=` field. Two separate commands control it:
+
+- `\x1bS\nFB\n\x80` / `\x1bS\nADF\n\x80` — select flatbed or ADF (reply `0x80`).
+- `\x1bX\n\x80` — advance to the next ADF page.
+
+`D=SIN` / `D=DUP` in the scan command only select simplex vs. duplex output.
+
+There is also an `\x1bD\nADF\n\x80` "document check" command, but on the
+pagepro 1590MF it is **not usable**: it replies `0xC2` ("no document") even
+with paper loaded, and it leaves the scanner unable to start the following
+scan (the next `\x1bX` returns `0xC2` immediately). Whether a page is present
+must instead be inferred from the response to the scan/next-page command:
+a queued sheet streams data records, while an empty feeder answers at once
+with a bare `0x80` (or `0xC2`) and no data.
 
 #### Decompilation of Command Formatter (`0x10002890`):
 ```c
@@ -172,34 +228,58 @@ void __thiscall FUN_10002890(void *this, ushort *param_1, LPSTR param_2)
     __itoa_s((uint)param_1[1], local_14, 0x10, 10);
     lstrcatA(param_2, local_14);
     lstrcatA(param_2, "\n");
-    // Color Mode (TEXT, GRAY256, CGRAY)
-    // Brightness B= and Contrast N=
-    lstrcatA(param_2, "B=");
-    ...
-    lstrcatA(param_2, "N=");
-    ...
+    // M= mode token (TEXT, GRAY64, C256, CGRAY), C= compression
+    // B= brightness, N= contrast
     lstrcatA(param_2, "A="); // Scan Area dots
     ...
-    lstrcatA(param_2, "D="); // Document Source (SIN = Flatbed, ADF = Feeder)
+    lstrcatA(param_2, "D="); // Simplex (SIN) or Duplex (DUP)
     lstrcatA(param_2, "\x80"); // Terminator
   }
 }
 ```
 
 #### Frame Structure on Bulk IN Endpoint:
-The scanner streams packets across Interface 1 Bulk IN:
-- **Status / Boundary Bytes**:
-  - `0x80`: End of page.
-  - `0x82`: ADF feeder empty.
-- **Data Frame Header (`0x81..0xC1`)**:
-  - Bytes `[1..2]`: 16-bit little-endian wrapper length (`wrapper_len`).
-  - Bytes `[3 .. 3 + wrapper_len]`: 10-byte line metadata header (`42 07 00 01 00 84 00 00 00 00`).
-  - Next 2 bytes: 16-bit little-endian payload length (`payload_len`).
-  - Next `payload_len` bytes:
-    - **Monochrome / Grayscale**: Apple/Brother PackBits compressed scanline.
-    - **True Color 24-bit**: Fragments of a single continuous baseline JPEG stream. Concatenating all payloads yields a complete JPEG image!
+Every record begins with a header byte. A header with the high bit set
+(`>= 0x80`) is a status marker; a header below `0x80` starts a data line and
+encodes the pixel format in bits `0x1C` and the compression in bits `0x03`.
 
-This was implemented in Python 3 using `pyusb` and `Pillow` in [`scanner/km1590_scan.py`](../scanner/km1590_scan.py).
+- **Status bytes** (as observed on a physical pagepro 1590MF):
+  - `0x80`: page finished. When it arrives with **no preceding data**, it is
+    the reply to a scan/next-page command on an empty feeder.
+  - `0x81`: page finished, another page is queued.
+  - `0x82`: normal end of a fed ADF page (also used for the last sheet).
+  - `0x83`: cancelled.
+  - `0x84` / `0x85`: duplex synchronisation (two-byte marker).
+  - `0xC2`: feeder holds no document (reply to a scan/next-page command).
+  - `0x81`/`0x82` are followed by a small descriptor record
+    `[len:2 LE][len bytes]`, observed as `03 00 <page:2 LE> 84` where the
+    page counter increments per sheet. Consume it so the next page stays
+    aligned. A real two-sheet job therefore ends each page with
+    `82 03 00 01 00 84` then `82 03 00 02 00 84`, and the third request
+    returns a bare `80`.
+- **Data record** (`header < 0x80`):
+  - Bytes `[1..2]`: 16-bit little-endian wrapper length (`wrapper_len`).
+  - Bytes `[3 .. 3 + wrapper_len]`: wrapper. For this device it is always the
+    7-byte sequence `01 00 84 00 00 00 00`.
+  - Next 2 bytes: 16-bit little-endian payload length.
+  - Next `payload_len` bytes:
+    - `header & 0x03 == 2`: Apple/Brother PackBits compressed scanline.
+    - `header & 0x03 == 0`: uncompressed scanline (the scanner picks whichever
+      is shorter, so a grayscale page mixes both record types).
+    - **True Color 24-bit**: fragments of a single continuous baseline JPEG
+      stream. Concatenating all payloads yields a complete JPEG image.
+
+Bulk IN reads frequently return **zero bytes** while the lamp and motor spin
+up (roughly five seconds on a cold start). This is normal: keep polling, and
+only treat a read as end-of-page when a status byte arrives.
+
+
+This was first implemented in Python 3 using `pyusb` and `Pillow` in [`scanner/km1590_scan.py`](../scanner/km1590_scan.py), and then ported to a native SANE backend:
+
+- [`scanner/km1590mf_proto.c`](../scanner/km1590mf_proto.c) — command builder, streaming record parser and PackBits decoder (hardware-independent, unit-tested).
+- [`scanner/km1590mf.c`](../scanner/km1590mf.c) — SANE API, libusb transport, and libjpeg decoding of the 24-bit color stream.
+
+The backend exports `sane_km1590mf_*` and is loaded by SANE's `dll` backend as `libsane-km1590mf.so.1`. Color pages are decoded from the concatenated JPEG fragments into `SANE_FRAME_RGB`; grayscale and line art are returned as `SANE_FRAME_GRAY` at 8 and 1 bits per pixel respectively.
 
 ---
 
@@ -235,6 +315,7 @@ Both test suites verify the reverse-engineered logic:
    - Empty white line encodes to `0xFF`.
    - Sequential identical lines produce zero delta edits.
    - Block framing correctly prepends `%dw\x00<count>`.
+   - `tests/test_e2e.sh` feeds a synthetic CUPS raster through the filter and decodes the result with an independent 1030 decoder, asserting a byte-for-byte match and checking PJL option mapping (resolution, tray, media type, paper, duplex).
 2. **Scanner Tests**:
    - PackBits decompression accurately expands literals and runlength blocks.
    - Command builder matches Windows driver strings byte-for-byte.
