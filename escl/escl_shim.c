@@ -653,6 +653,20 @@ static void capabilities_xml(sbuf *s) {
     sb_printf(s, "</scan:ScannerCapabilities>\n");
 }
 
+/* We have no way to read the feeder sensor over brscan, so report the only
+ * thing we know for certain: a feeder job in flight means paper is moving.
+ * ScannerAdfUnknown is the honest idle value and, unlike ScannerAdfEmpty, it
+ * does not make a client hide its feeder option. */
+static const char *adf_state(void) {
+    for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].id && jobs[i].p.source == KM_SOURCE_ADF &&
+            jobs[i].scan_state == SCAN_RUNNING) {
+            return "ScannerAdfProcessing";
+        }
+    }
+    return "ScannerAdfUnknown";
+}
+
 static void status_xml(sbuf *s) {
     int busy = 0;
 
@@ -669,35 +683,106 @@ static void status_xml(sbuf *s) {
               "xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">\n"
               "  <pwg:Version>2.63</pwg:Version>\n"
               "  <pwg:State>%s</pwg:State>\n"
+              "  <pwg:StateReasons>\n"
+              "    <pwg:StateReason>None</pwg:StateReason>\n"
+              "  </pwg:StateReasons>\n"
+              "  <scan:AdfState>%s</scan:AdfState>\n"
               "  <scan:Jobs>\n",
-              busy ? "Processing" : "Idle");
+              busy ? "Processing" : "Idle", adf_state());
 
     for (int i = 0; i < MAX_JOBS; i++) {
         escl_job *j = &jobs[i];
+        int to_transfer;
+        int completed;
+
         if (!j->id) {
             continue;
         }
+
+        /* Every job yields at most one document (batch mode packs the whole
+         * feeder into it), so count documents, not sheets: a 3-sheet ADF batch
+         * is one image scanned and one image to transfer.  Reporting the sheet
+         * count here makes a strict client see completed > to-transfer and
+         * decide the job is over.
+         *
+         * ImagesToTransfer must stay 1 until that document has actually been
+         * handed over: a status-driven client that sees 0 while the job is
+         * still unfetched concludes there is nothing to collect and reports a
+         * failed scan.  It only becomes 0 after NextDocument has served the
+         * document, or when the job produced none at all. */
+        completed = (j->scan_state == SCAN_DONE && j->nbuf > 0) ? 1 : 0;
+        if (j->served || j->state == JOB_ABORTED || j->state == JOB_CANCELED) {
+            to_transfer = 0;
+        } else {
+            to_transfer = 1;
+        }
+
+        long age = j->created ? (long)(time(NULL) - j->created) : 0;
+
+        if (age < 0) {
+            age = 0;
+        }
+
         sb_printf(s,
                   "    <scan:JobInfo>\n"
-                  "      <pwg:JobUri>/eSCL/ScanJobs/%d</pwg:JobUri>\n"
+                  "      <pwg:JobUri>http://%u.%u.%u.%u:%d/eSCL/ScanJobs/%d"
+                  "</pwg:JobUri>\n"
                   "      <pwg:JobUuid>%s</pwg:JobUuid>\n"
-                  "      <scan:Age>0</scan:Age>\n"
+                  "      <scan:Age>%ld</scan:Age>\n"
                   "      <pwg:ImagesCompleted>%d</pwg:ImagesCompleted>\n"
-                  /* Every job here yields exactly one document (batch mode
-                   * packs the whole feeder into it).  Clients that loop
-                   * ImagesToTransfer times over NextDocument otherwise wait
-                   * for a count that never arrives. */
                   "      <pwg:ImagesToTransfer>%d</pwg:ImagesToTransfer>\n"
                   "      <pwg:JobState>%s</pwg:JobState>\n"
                   "      <pwg:JobStateReasons>\n"
                   "        <pwg:JobStateReason>%s</pwg:JobStateReason>\n"
                   "      </pwg:JobStateReasons>\n"
                   "    </scan:JobInfo>\n",
-                  j->id, j->uuid, j->pages, j->finished ? 0 : 1,
+                  (cfg_addr >> 24) & 0xFF, (cfg_addr >> 16) & 0xFF,
+                  (cfg_addr >> 8) & 0xFF, cfg_addr & 0xFF, cfg_listen_port,
+                  j->id, j->uuid, age, completed, to_transfer,
                   state_name(j->state), state_reason(j->state));
     }
 
     sb_printf(s, "  </scan:Jobs>\n</scan:ScannerStatus>\n");
+}
+
+/* GET /eSCL/ScanJobs/<id>/ScanImageInfo.  eSCL 2.6 clients fetch this before
+ * the document to learn its pixel dimensions; without the route they get a
+ * 404 and some treat the job as broken. */
+static void image_info_xml(sbuf *s, escl_job *j, const char *fmt) {
+    int width = j->p.right;
+    int height = j->p.bottom;
+    int bytes_per_line;
+
+    if (j->nbuf > 0) {
+        width = j->buf[0].width ? (int)j->buf[0].width : width;
+        height = j->buf[0].height ? (int)j->buf[0].height : height;
+    }
+    if (j->p.mode == KM_MODE_LINEART) {
+        bytes_per_line = (width + 7) / 8;
+    } else if (j->p.mode == KM_MODE_GRAY) {
+        bytes_per_line = width;
+    } else {
+        bytes_per_line = width * 3;
+    }
+
+    sb_printf(s,
+              "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+              "<scan:ScanImageInfo "
+              "xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" "
+              "xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">\n"
+              "  <pwg:JobUri>http://%u.%u.%u.%u:%d/eSCL/ScanJobs/%d"
+              "</pwg:JobUri>\n"
+              "  <pwg:JobUuid>%s</pwg:JobUuid>\n"
+              "  <scan:ImageNumber>1</scan:ImageNumber>\n"
+              "  <scan:ImageFormat>%s</scan:ImageFormat>\n"
+              "  <scan:ActualWidth>%d</scan:ActualWidth>\n"
+              "  <scan:ActualHeight>%d</scan:ActualHeight>\n"
+              "  <scan:ActualBytesPerLine>%d</scan:ActualBytesPerLine>\n"
+              "  <scan:BytesPerLine>%d</scan:BytesPerLine>\n"
+              "</scan:ScanImageInfo>\n",
+              (cfg_addr >> 24) & 0xFF, (cfg_addr >> 16) & 0xFF,
+              (cfg_addr >> 8) & 0xFF, cfg_addr & 0xFF, cfg_listen_port, j->id,
+              j->uuid, fmt, width, height, bytes_per_line, bytes_per_line);
 }
 
 /* ---- scanning --------------------------------------------------------- */
@@ -1049,11 +1134,11 @@ static void handle_conn(int fd) {
     /* The device holds one control session, so a second scan while a worker is
      * running would block or corrupt it.  Refuse a new job quickly and let the
      * client retry; NextDocument is fine — it waits on the running worker — and
-     * status and capabilities stay answerable throughout. */
-    if (g_scan_busy &&
-        ((strcmp(req.method, "POST") == 0 &&
-          strcmp(req.path, "/eSCL/ScanJobs") == 0) ||
-         strcmp(req.method, "DELETE") == 0)) {
+     * status, capabilities and ScanImageInfo stay answerable throughout.
+     * DELETE is handled below: cancelling a *finished* job is always safe and
+     * clients routinely do it right after the last 404. */
+    if (g_scan_busy && strcmp(req.method, "POST") == 0 &&
+        strcmp(req.path, "/eSCL/ScanJobs") == 0) {
         if (cfg_verbose) {
             fprintf(stderr, "escl: busy, refused %s %s during a scan\n",
                     req.method, req.path);
@@ -1106,9 +1191,31 @@ static void handle_conn(int fd) {
                     j->p.mode == KM_MODE_GRAY ? "gray" : "lineart",
                     j->p.resolution, j->p.right, j->p.bottom);
         }
-        snprintf(loc, sizeof(loc), "Location: http://%s:%d/eSCL/ScanJobs/%d\r\n",
-                 cfg_hostname, cfg_listen_port, j->id);
+        /* Publish the address the client actually connected to.  A .local
+         * name would need mDNS, which Android's HTTP stack cannot resolve. */
+        snprintf(loc, sizeof(loc), "Location: http://%u.%u.%u.%u:%d/eSCL/ScanJobs/%d\r\n",
+                 (cfg_addr >> 24) & 0xFF, (cfg_addr >> 16) & 0xFF,
+                 (cfg_addr >> 8) & 0xFF, cfg_addr & 0xFF, cfg_listen_port,
+                 j->id);
         respond(fd, 201, "Created", "text/plain", "", 0, loc);
+        return;
+    }
+
+    /* ScanImageInfo names one document of a job. */
+    if (strcmp(req.method, "GET") == 0 &&
+        strstr(req.path, "/eSCL/ScanJobs/") != NULL &&
+        strstr(req.path, "/ScanImageInfo") != NULL) {
+        const char *p = strstr(req.path, "/eSCL/ScanJobs/");
+        escl_job *j = job_by_id(atoi(p + strlen("/eSCL/ScanJobs/")));
+
+        if (!j || j->nbuf == 0) {
+            respond_text(fd, 404, "Not Found", "no image\n");
+            return;
+        }
+        image_info_xml(&doc, j, j->nbuf == 1 && j->want_jpeg && j->buf[0].is_jpeg
+                              ? "image/jpeg" : "application/pdf");
+        respond(fd, 200, "OK", "text/xml; charset=utf-8", doc.data, doc.len, NULL);
+        sb_free(&doc);
         return;
     }
 
@@ -1116,13 +1223,16 @@ static void handle_conn(int fd) {
         (strcmp(req.path, "/eSCL/NextDocument") == 0 ||
          strstr(req.path, "/NextDocument") != NULL)) {
         escl_job *j = NULL;
+        int named = 0;
 
-        /* Prefer the job named in the path. */
+        /* Prefer the job named in the path.  If it names one we do not have,
+         * do not quietly serve a different job's document. */
         const char *p = strstr(req.path, "/eSCL/ScanJobs/");
         if (p) {
+            named = 1;
             j = job_by_id(atoi(p + strlen("/eSCL/ScanJobs/")));
         }
-        if (!j) {
+        if (!j && !named) {
             j = current_job();
         }
         if (!j) {
@@ -1162,12 +1272,21 @@ static void handle_conn(int fd) {
         escl_job *j = job_by_id(atoi(p + strlen("/eSCL/ScanJobs/")));
 
         if (j) {
-            if (j->net_open) {
-                kmnet_close(&j->net);
-                j->net_open = 0;
+            /* A running job cannot be interrupted: the device owns the
+             * session and would answer -NG 401 to the next client.  Let the
+             * worker finish and tell the client to come back. */
+            if (j->scan_state == SCAN_RUNNING) {
+                respond_text(fd, 503, "Service Unavailable", "scan running\n");
+                return;
             }
-            j->state = JOB_CANCELED;
-            j->finished = 1;
+            if (cfg_verbose) {
+                fprintf(stderr, "escl: job %d deleted (%s)\n", j->id,
+                        state_name(j->state));
+            }
+            if (active_job >= 0 && &jobs[active_job] == j) {
+                active_job = -1;
+            }
+            job_reset(j);      /* drop it from ScannerStatus, like a real one */
         }
         respond(fd, 200, "OK", "text/plain", "", 0, NULL);
         return;
