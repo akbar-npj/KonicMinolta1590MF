@@ -108,6 +108,7 @@ Options:
 | `-a addr` | IPv4 address to advertise (default: the address of the route to `-H`) |
 | `-n name` | mDNS service instance name |
 | `-h name` | mDNS host name (default `km1590mf.local`) |
+| `-j` | serve JPEG requests as colour captures (see §3.4) |
 | `-v` | log every request |
 
 The advertised address defaults to the **route to the printer**, not the
@@ -185,6 +186,13 @@ Two caveats for third-party eSCL clients:
   JPEG stream in colour mode. Clients that honour `Content-Type` are fine;
   clients that assume JPEG bytes regardless will not be. Most eSCL apps default
   to PDF for documents, so this is rarely encountered.
+
+  If an app does choke on it, start the shim with **`-j`**: a JPEG request is
+  then captured in colour, so a real JPEG can be returned. Two caveats — the
+  page picks up paper colour and slight chroma noise, and 1-bit line-art becomes
+  a much larger colour JPEG; and it only affects `image/jpeg` requests, so PDF
+  scans keep their requested mode and stay grayscale or line-art. Without `-j`
+  the behaviour above is unchanged.
 
 ### 3.5 Install as a service
 

@@ -50,6 +50,7 @@ static const char *cfg_instance = "KONICA MINOLTA pagepro 1590MF";
 static const char *cfg_hostname = "km1590mf.local";
 static uint32_t cfg_addr;      /* host byte order */
 static int cfg_verbose;
+static int cfg_jpeg_color;
 static char cfg_uuid[40];
 
 /* ---- jobs ------------------------------------------------------------- */
@@ -459,6 +460,15 @@ static int parse_settings(const char *body, size_t len, escl_job *j) {
         if (strcasecmp(val, "image/jpeg") == 0) {
             j->want_jpeg = 1;
         }
+    }
+
+    /* Some clients ask for image/jpeg together with a grayscale or line-art
+     * colour mode.  The scanner only produces a JPEG stream in colour mode,
+     * so without this we would answer with a PDF the client may not expect.
+     * Enabling it trades fidelity for compatibility: text pages pick up paper
+     * colour and line-art becomes a much larger colour JPEG.  Off by default. */
+    if (cfg_jpeg_color && j->want_jpeg && j->p.mode != KM_MODE_COLOR) {
+        j->p.mode = KM_MODE_COLOR;
     }
 
     if (tag_int(tmp, "Width", 0) > 0) {
@@ -897,6 +907,9 @@ static void usage(const char *argv0) {
             "  -a addr   IPv4 address to advertise (default: default-route address)\n"
             "  -n name   mDNS service instance name\n"
             "  -h name   mDNS host name (default km1590mf.local)\n"
+            "  -j        serve JPEG requests as colour captures (compatibility\n"
+            "            fallback for clients that ask for image/jpeg in a\n"
+            "            grayscale or line-art mode; costs fidelity)\n"
             "  -v        verbose\n"
             "\n"
             "The shim needs no libusb, libjpeg or SANE: it reaches the scanner\n"
@@ -914,7 +927,7 @@ int main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
 
-    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:v")) != -1) {
+    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vj")) != -1) {
         switch (opt) {
         case 'H': cfg_scanner_host = optarg; break;
         case 'P': cfg_scanner_port = atoi(optarg); break;
@@ -922,6 +935,7 @@ int main(int argc, char **argv) {
         case 'n': cfg_instance = optarg; break;
         case 'h': cfg_hostname = optarg; break;
         case 'v': cfg_verbose = 1; break;
+        case 'j': cfg_jpeg_color = 1; break;
         case 'a': {
             struct in_addr in;
             if (inet_pton(AF_INET, optarg, &in) == 1) {
