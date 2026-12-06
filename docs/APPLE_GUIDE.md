@@ -316,9 +316,11 @@ also the quickest end-to-end test.
 
 **ADF scan saves only the first page.**
 The shim does return every page — a three-sheet job answered 200, 200, 200,
-404. Some clients, OpenAirScan among them, fetch `NextDocument` only once.
-ScanAble loops until the feeder is empty, so use it for ADF: force the source
-with `-s adf` (or the control page) and keep the output format on PDF.
+404, logged as `NextDocument job 1 -> 200 (... 3 page(s) so far)`. OpenAirScan
+does fetch all of them (four `NextDocument` calls for three sheets) but its PDF
+ends up with a single page, so the loss is in the app. Use ScanAble for ADF,
+which handles multi-page jobs, and force the source with `-s adf` (or the
+control page).
 
 **"Scanner is busy" / jobs hang.**
 Only one eSCL job can drive the scanner at a time. A previous job may still
