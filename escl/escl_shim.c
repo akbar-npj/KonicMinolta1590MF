@@ -43,6 +43,7 @@
 /* The scanner allows one control session.  If a client walks away mid-job we
  * must give it back, or the device answers -NG 401 to everyone. */
 #define JOB_IDLE_RELEASE 60
+#define JOB_ABANDON      30
 
 /* ---- configuration ---------------------------------------------------- */
 
@@ -85,6 +86,7 @@ typedef struct {
     int pages;
     int net_open;
     int finished;      /* no further documents for this job */
+    time_t created;    /* accepted at, to retire jobs nobody pulls */
     time_t last_use;   /* last NextDocument served, to release the session */
     kmnet net;
     char uuid[40];
@@ -101,6 +103,18 @@ static const char *state_name(int s) {
     case JOB_COMPLETED:  return "Completed";
     case JOB_CANCELED:   return "Canceled";
     default:             return "Aborted";
+    }
+}
+
+/* Strict clients want a reason alongside the state; without one they treat a
+ * finished job as still in flight and keep polling. */
+static const char *state_reason(int s) {
+    switch (s) {
+    case JOB_PENDING:    return "JobQueued";
+    case JOB_PROCESSING: return "JobScanning";
+    case JOB_COMPLETED:  return "JobCompletedSuccessfully";
+    case JOB_CANCELED:   return "JobCanceledByUser";
+    default:             return "JobAbortedBySystem";
     }
 }
 
@@ -199,7 +213,13 @@ static void respond(int fd, int code, const char *reason, const char *ctype,
         return;
     }
     if (len) {
-        (void)send_all(fd, body, len);
+        if (send_all(fd, body, len) < 0 && cfg_verbose) {
+            /* The client hung up mid-body, which is how a short read timeout
+             * looks from here.  Without this the log says the document was
+             * sent when only part of it ever left. */
+            fprintf(stderr, "escl: body write failed after %zu bytes "
+                            "(errno %d)\n", len, errno);
+        }
     }
 }
 
@@ -672,9 +692,12 @@ static void status_xml(sbuf *s) {
                    * for a count that never arrives. */
                   "      <pwg:ImagesToTransfer>%d</pwg:ImagesToTransfer>\n"
                   "      <pwg:JobState>%s</pwg:JobState>\n"
+                  "      <pwg:JobStateReasons>\n"
+                  "        <pwg:JobStateReason>%s</pwg:JobStateReason>\n"
+                  "      </pwg:JobStateReasons>\n"
                   "    </scan:JobInfo>\n",
                   j->id, j->uuid, j->pages, j->finished ? 0 : 1,
-                  state_name(j->state));
+                  state_name(j->state), state_reason(j->state));
     }
 
     sb_printf(s, "  </scan:Jobs>\n</scan:ScannerStatus>\n");
@@ -1176,6 +1199,7 @@ static void handle_conn(int fd) {
          * only pull NextDocument once the job has left Pending would otherwise
          * wait for a state that never comes. */
         j->state = JOB_PROCESSING;
+        j->created = time(NULL);
         active_job = (int)(j - jobs);
         if (cfg_verbose) {
             fprintf(stderr, "escl: job %d: %s, %s, %ddpi, %dx%d px\n", j->id,
@@ -1615,6 +1639,19 @@ int main(int argc, char **argv) {
                 }
                 if (cfg_verbose) {
                     fprintf(stderr, "escl: job %d idle, released scanner\n",
+                            j->id);
+                }
+            }
+
+            /* A job that was accepted and never pulled keeps the scanner
+             * reporting Processing, and a status-driven client then waits for
+             * an Idle that never comes.  Retire it. */
+            if (j->id && !j->finished && !j->net_open && j->pages == 0 &&
+                j->created && time(NULL) - j->created >= JOB_ABANDON) {
+                j->finished = 1;
+                j->state = JOB_CANCELED;
+                if (cfg_verbose) {
+                    fprintf(stderr, "escl: job %d abandoned, cancelled\n",
                             j->id);
                 }
             }
