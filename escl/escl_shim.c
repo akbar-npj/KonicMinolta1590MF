@@ -20,6 +20,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -65,8 +66,6 @@ static char cfg_uuid[40];
 #define MAX_BATCH_BYTES  (64u << 20)
 
 static int g_mdns_fd = -1;         /* -1 = not advertising */
-static int g_listen_fd = -1;       /* accepted on while a batch streams */
-static int g_scanning;             /* a batch holds the scanner right now */
 
 /* ---- jobs ------------------------------------------------------------- */
 
@@ -90,7 +89,20 @@ typedef struct {
     time_t last_use;   /* last NextDocument served, to release the session */
     kmnet net;
     char uuid[40];
+
+    /* The device scans as soon as a job is accepted, so the sheets are pulled
+     * in a worker thread and buffered.  A client that polls ScannerStatus sees
+     * ImagesCompleted climb and then collects the document with no wait; the
+     * old lazy design only started scanning when NextDocument arrived, which
+     * made clients with a short timeout give up. */
+    km_page *buf;
+    int nbuf;
+    int scan_state;    /* SCAN_* */
+    int served;        /* the document has been handed out */
+    pthread_t th;
 } escl_job;
+
+enum { SCAN_IDLE = 0, SCAN_RUNNING, SCAN_DONE, SCAN_FAILED };
 
 static escl_job jobs[MAX_JOBS];
 static int job_seq;
@@ -132,6 +144,12 @@ static void job_reset(escl_job *j) {
         kmnet_close(&j->net);
         j->net_open = 0;
     }
+    if (j->buf) {
+        for (int i = 0; i < j->nbuf; i++) {
+            km_page_free(&j->buf[i]);
+        }
+        free(j->buf);
+    }
     memset(j, 0, sizeof(*j));
     j->state = JOB_PENDING;
 }
@@ -141,8 +159,12 @@ static escl_job *job_alloc(void) {
     escl_job *reusable = NULL;
 
     /* Prefer a never-used slot so recently finished jobs stay visible in
-     * ScannerStatus; only recycle once all slots are taken. */
+     * ScannerStatus; only recycle once all slots are taken.  Never take a slot
+     * whose worker is still scanning. */
     for (int i = 0; i < MAX_JOBS; i++) {
+        if (jobs[i].scan_state == SCAN_RUNNING) {
+            continue;
+        }
         if (jobs[i].id == 0) {
             slot = &jobs[i];
             break;
@@ -225,31 +247,6 @@ static void respond(int fd, int code, const char *reason, const char *ctype,
 
 static void respond_text(int fd, int code, const char *reason, const char *msg) {
     respond(fd, code, reason, "text/plain; charset=utf-8", msg, strlen(msg), NULL);
-}
-
-/* Streamed responses: a batch PDF is written as it is scanned, so the client
- * sees data instead of a minute of silence.  Delimited by closing the
- * connection, which is what HTTP/1.0 did and every client accepts; chunked
- * framing is the other option but it is one more thing to get wrong. */
-static int respond_stream(int fd, const char *ctype) {
-    char head[384];
-    int n = snprintf(head, sizeof(head),
-                     "HTTP/1.1 200 OK\r\n"
-                     "Content-Type: %s\r\n"
-                     "Cache-Control: no-cache\r\n"
-                     "Connection: close\r\n\r\n",
-                     ctype);
-
-    if (n < 0) {
-        return -1;
-    }
-    return send_all(fd, head, (size_t)n);
-}
-
-static int fd_sink(void *ctx, const void *p, size_t n) {
-    int fd = *(int *)ctx;
-
-    return send_all(fd, p, n);
 }
 
 /* Read one request.  Returns 0 on success, -1 on failure. */
@@ -715,171 +712,115 @@ static double now_s(void) {
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-/* A batch keeps the accept loop busy for tens of seconds.  Clients poll
- * ScannerStatus (and sometimes re-fetch capabilities) while they wait; if
- * those hang, they conclude the scanner died and drop the response we are
- * still streaming.  So between pages, answer whatever is waiting. */
-static void pump_pending(void) {
-    for (int i = 0; i < 4 && g_listen_fd >= 0; i++) {
-        fd_set rfds;
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
-        int cfd;
+/* The device accepts one control session, so only one worker may scan. */
+static pthread_mutex_t g_scan_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_scan_busy;
 
-        FD_ZERO(&rfds);
-        FD_SET(g_listen_fd, &rfds);
-        if (select(g_listen_fd + 1, &rfds, NULL, NULL, &tv) <= 0) {
-            return;
-        }
-        cfd = accept(g_listen_fd, NULL, NULL);
-        if (cfd < 0) {
-            return;
-        }
-
-        struct timeval rt = { .tv_sec = 2, .tv_usec = 0 };
-        struct timeval st = { .tv_sec = 5, .tv_usec = 0 };
-        int nd = 1;
-
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof(rt));
-        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &st, sizeof(st));
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
-
-        handle_conn(cfd);
-        close(cfd);
-    }
-}
-
-/* Batch mode: pull the whole feeder and answer with one multi-page PDF.
- * Every client seen so far keeps a single document per job (OpenAirScan keeps
- * the last, ScanAble starts a new job per sheet), so one document is the only
- * shape that survives them.
+/* Pull the sheets for a job into its buffer.
  *
- * The PDF is streamed: each page is flushed as soon as it is scanned.  Without
- * that the client sits in silence for ~10 s per sheet and gives up before the
- * first byte arrives.  Returns 2 when it has written the response itself. */
-static int job_batch_inner(escl_job *j, int fd) {
-    pdfw *w;
+ * This runs in its own thread, started when the job is accepted, because a
+ * real scanner starts the moment the job is created.  Clients that poll
+ * ScannerStatus while they wait then see ImagesCompleted climb, and the
+ * document is ready the instant they ask for it.  The old design only started
+ * scanning on NextDocument, which left the app staring at a job that looked
+ * idle and eventually timing out. */
+static void *scan_worker(void *arg) {
+    escl_job *j = arg;
     km_page pg;
     size_t total = 0;
-    long sent;
     int n = 0;
-    int rc;
-    double t0;
-    double tstart = now_s();
+    int failed = 0;
+    double t0, tstart = now_s();
 
-    if (kmnet_begin(&j->net, &j->p, 1) < 0) {
-        goto fail;
-    }
-    /* Read page one before committing to a response, so an empty feeder can
-     * still be an honest 404. */
-    t0 = now_s();
-    rc = kmnet_read_page(&j->net, &j->p, &pg);
-    if (rc > 0 && cfg_verbose) {
-        fprintf(stderr, "escl: sheet 1 scanned in %.1f s\n", now_s() - t0);
-    }
-    if (rc == 0) {
-        kmnet_close(&j->net);
-        j->net_open = 0;
-        j->finished = 1;
-        j->state = JOB_ABORTED;
-        return 0;
-    }
-    if (rc < 0) {
-        goto fail;
-    }
+    pthread_mutex_lock(&g_scan_lock);
+    g_scan_busy = 1;
 
-    if (respond_stream(fd, "application/pdf") < 0) {
-        km_page_free(&pg);
-        goto fail;
+    if (kmnet_open(&j->net, cfg_scanner_host, cfg_scanner_port) < 0) {
+        fprintf(stderr, "escl: cannot reach scanner at %s:%d\n",
+                cfg_scanner_host, cfg_scanner_port);
+        failed = 1;
+        goto out;
     }
-    w = pdfw_open(fd_sink, &fd);
-    if (!w) {
-        km_page_free(&pg);
-        j->finished = 1;
-        j->state = JOB_ABORTED;
-        if (j->net_open) {
-            kmnet_close(&j->net);
-            j->net_open = 0;
-        }
-        return 2;
-    }
+    j->net_open = 1;
 
     for (;;) {
-        total += pg.len;
-        if (pdfw_page(w, &pg) < 0) {
-            km_page_free(&pg);
-            break;                      /* client went away */
-        }
-        km_page_free(&pg);
-        n++;
-        /* Publish progress as we go: a client polling ScannerStatus during a
-         * long batch then sees ImagesCompleted climb instead of a stuck 0. */
-        j->pages = n;
-
-        pump_pending();
-
-        if (n >= MAX_BATCH_PAGES || total >= MAX_BATCH_BYTES) {
-            break;
-        }
         if (kmnet_begin(&j->net, &j->p, n + 1) < 0) {
+            failed = 1;
             break;
         }
         t0 = now_s();
-        rc = kmnet_read_page(&j->net, &j->p, &pg);
+        int rc = kmnet_read_page(&j->net, &j->p, &pg);
+
         if (rc > 0 && cfg_verbose) {
             fprintf(stderr, "escl: sheet %d scanned in %.1f s\n", n + 1,
                     now_s() - t0);
         }
-        if (rc <= 0) {
+        if (rc < 0) {
+            failed = 1;
+            break;
+        }
+        if (rc == 0) {
+            break;                      /* no more sheets */
+        }
+
+        km_page *nb = realloc(j->buf, (size_t)(n + 1) * sizeof(*nb));
+
+        if (!nb) {
+            km_page_free(&pg);
+            failed = 1;
+            break;
+        }
+        j->buf = nb;
+        j->buf[n] = pg;
+        n++;
+        total += pg.len;
+        j->nbuf = n;                    /* the document source for NextDocument */
+        j->pages = n;                   /* visible to ScannerStatus */
+
+        /* One sheet per job unless this is an ADF batch. */
+        if (!(cfg_batch && j->p.source == KM_SOURCE_ADF)) {
+            break;
+        }
+        if (n >= MAX_BATCH_PAGES || total >= MAX_BATCH_BYTES) {
             break;
         }
     }
 
+out:
     if (j->net_open) {
         kmnet_close(&j->net);
         j->net_open = 0;
     }
     j->finished = 1;
-
-    if (n == 0) {
-        pdfw_abort(w);
+    if (failed) {
+        j->scan_state = SCAN_FAILED;
         j->state = JOB_ABORTED;
-        return 2;
-    }
-
-    j->pages = n;
-    j->state = JOB_COMPLETED;
-    sent = pdfw_bytes(w);
-    if (pdfw_close(w) < 0) {
-        if (cfg_verbose) {
-            fprintf(stderr,
-                    "escl: batch job %d: %d page(s), %ld bytes, client went "
-                    "away (errno %d)\n", j->id, n, sent, errno);
-        }
-        return 2;
+    } else {
+        j->scan_state = SCAN_DONE;
+        j->state = n > 0 ? JOB_COMPLETED : JOB_ABORTED;
     }
     if (cfg_verbose) {
-        fprintf(stderr, "escl: batch job %d: %d page(s), %ld bytes sent in "
-                        "%.1f s\n", j->id, n, sent, now_s() - tstart);
+        fprintf(stderr, "escl: job %d: %d page(s) buffered in %.1f s\n",
+                j->id, n, now_s() - tstart);
     }
-    return 2;
-
-fail:
-    if (j->net_open) {
-        kmnet_close(&j->net);
-        j->net_open = 0;
-    }
-    j->finished = 1;
-    j->state = JOB_ABORTED;
-    return -1;
+    g_scan_busy = 0;
+    pthread_mutex_unlock(&g_scan_lock);
+    return NULL;
 }
 
-static int job_batch(escl_job *j, int fd) {
-    int rc;
+/* Start scanning for a freshly accepted job. */
+static void job_start_scan(escl_job *j) {
+    j->scan_state = SCAN_RUNNING;
+    j->state = JOB_PROCESSING;
+    j->created = time(NULL);
 
-    g_scanning = 1;
-    rc = job_batch_inner(j, fd);
-    g_scanning = 0;
-    return rc;
+    if (pthread_create(&j->th, NULL, scan_worker, j) != 0) {
+        j->scan_state = SCAN_FAILED;
+        j->finished = 1;
+        j->state = JOB_ABORTED;
+        return;
+    }
+    pthread_detach(j->th);
 }
 
 
@@ -888,101 +829,62 @@ static int job_batch(escl_job *j, int fd) {
  *   0  no more documents (job finished)
  *  -1  failure (job aborted) */
 static int job_next(escl_job *j, sbuf *out, const char **ctype, int fd) {
-    km_page pg;
-    int rc;
+    int rc = 1;
 
+    (void)fd;
     memset(out, 0, sizeof(*out));
 
-    if (j->finished) {
-        return 0;
+    /* The worker started when the job was accepted; wait for it to finish
+     * rather than scanning here, so the document is ready in one shot. */
+    for (int i = 0; i < 1200 && j->scan_state == SCAN_RUNNING; i++) {
+        usleep(100000);
     }
 
-    if (!j->net_open) {
-        if (kmnet_open(&j->net, cfg_scanner_host, cfg_scanner_port) < 0) {
-            fprintf(stderr, "escl: cannot reach scanner at %s:%d\n",
-                    cfg_scanner_host, cfg_scanner_port);
-            j->state = JOB_ABORTED;
-            j->finished = 1;
-            return -1;
-        }
-        j->net_open = 1;
-        j->state = JOB_PROCESSING;
+    if (j->served) {
+        return 0;                       /* one document per job */
     }
-
-    if (j->pages > 0 && j->p.source == KM_SOURCE_FLATBED) {
+    if (j->scan_state == SCAN_FAILED) {
         j->finished = 1;
-        j->state = JOB_COMPLETED;
-        return 0;
-    }
-
-    /* A batch is always a PDF: there is no multi-page JPEG.  That is no worse
-     * than the existing mono path, which already answers a JPEG request with
-     * a PDF because the scanner only emits JPEG in colour mode. */
-    /* Keyed on the source in the request, not on the app: any client that
-     * names the feeder gets one multi-page PDF, and one that names the glass
-     * keeps the single-page path.  OpenAirScan has its own selector, so it is
-     * deliberately absent from client_defaults[] — forcing a source for it
-     * would break the choice it already makes. */
-    if (cfg_batch && j->p.source == KM_SOURCE_ADF && j->pages == 0) {
-        return job_batch(j, fd);
-    }
-
-    if (kmnet_begin(&j->net, &j->p, j->pages + 1) < 0) {
         j->state = JOB_ABORTED;
-        j->finished = 1;
         return -1;
     }
-
-    double t0 = now_s();
-
-    rc = kmnet_read_page(&j->net, &j->p, &pg);
-    if (rc > 0 && cfg_verbose) {
-        fprintf(stderr, "escl: page scanned in %.1f s\n", now_s() - t0);
-    }
-    if (rc == 0) {
+    if (j->scan_state != SCAN_DONE || j->nbuf == 0) {
+        /* Empty feeder, or nothing scanned: no document for this job. */
         j->finished = 1;
-        j->state = j->pages > 0 ? JOB_COMPLETED : JOB_ABORTED;
-        kmnet_close(&j->net);
-        j->net_open = 0;
+        if (j->state == JOB_PROCESSING) {
+            j->state = JOB_ABORTED;
+        }
         return 0;
     }
-    if (rc < 0) {
-        j->state = JOB_ABORTED;
-        j->finished = 1;
-        return -1;
-    }
 
-    j->pages++;
-
-    if (j->want_jpeg && pg.is_jpeg) {
-        /* Color scans are already JPEG; hand the stream back untouched. */
-        if (sb_put(out, pg.data, pg.len) < 0) {
-            km_page_free(&pg);
-            j->state = JOB_ABORTED;
-            j->finished = 1;
-            return -1;
+    if (j->nbuf == 1 && j->want_jpeg && j->buf[0].is_jpeg) {
+        /* Colour scans arrive as JPEG; hand the stream back untouched. */
+        if (sb_put(out, j->buf[0].data, j->buf[0].len) < 0) {
+            rc = -1;
+        } else {
+            *ctype = "image/jpeg";
         }
-        *ctype = "image/jpeg";
     } else {
-        if (pdf_from_page(&pg, out) < 0) {
-            km_page_free(&pg);
-            j->state = JOB_ABORTED;
-            j->finished = 1;
-            return -1;
-        }
-        *ctype = "application/pdf";
-    }
-    km_page_free(&pg);
+        const km_page *pages[MAX_BATCH_PAGES];
+        int n = j->nbuf < MAX_BATCH_PAGES ? j->nbuf : MAX_BATCH_PAGES;
 
-    if (j->p.source == KM_SOURCE_FLATBED) {
-        j->finished = 1;
-        j->state = JOB_COMPLETED;
-        if (j->net_open) {
-            kmnet_close(&j->net);
-            j->net_open = 0;
+        for (int i = 0; i < n; i++) {
+            pages[i] = &j->buf[i];
+        }
+        /* A batch is always a PDF: there is no multi-page JPEG.  That is no
+         * worse than the mono path, which already answers a JPEG request with
+         * a PDF because the scanner only emits JPEG in colour mode. */
+        if (pdf_from_pages(pages, n, out) < 0) {
+            rc = -1;
+        } else {
+            *ctype = "application/pdf";
         }
     }
-    return 1;
+
+    j->served = 1;
+    j->finished = 1;
+    j->state = rc < 0 ? JOB_ABORTED : JOB_COMPLETED;
+    return rc < 0 ? -1 : 1;
 }
 
 static escl_job *current_job(void) {
@@ -1144,13 +1046,13 @@ static void handle_conn(int fd) {
         }
     }
 
-    /* The device holds one control session, and a batch is mid-stream.  A
-     * second scan would either block or corrupt the response already going
-     * out, so refuse it quickly and let the client retry. */
-    if (g_scanning &&
+    /* The device holds one control session, so a second scan while a worker is
+     * running would block or corrupt it.  Refuse a new job quickly and let the
+     * client retry; NextDocument is fine — it waits on the running worker — and
+     * status and capabilities stay answerable throughout. */
+    if (g_scan_busy &&
         ((strcmp(req.method, "POST") == 0 &&
           strcmp(req.path, "/eSCL/ScanJobs") == 0) ||
-         strstr(req.path, "/NextDocument") != NULL ||
          strcmp(req.method, "DELETE") == 0)) {
         if (cfg_verbose) {
             fprintf(stderr, "escl: busy, refused %s %s during a scan\n",
@@ -1194,12 +1096,8 @@ static void handle_conn(int fd) {
                 j->p.source = (km_source)want;
             }
         }
-        /* The device starts scanning as soon as the job is accepted, so the
-         * job is Processing from here on.  Clients that poll ScannerStatus and
-         * only pull NextDocument once the job has left Pending would otherwise
-         * wait for a state that never comes. */
-        j->state = JOB_PROCESSING;
-        j->created = time(NULL);
+        /* The device starts scanning as soon as the job is accepted. */
+        job_start_scan(j);
         active_job = (int)(j - jobs);
         if (cfg_verbose) {
             fprintf(stderr, "escl: job %d: %s, %s, %ddpi, %dx%d px\n", j->id,
@@ -1543,7 +1441,6 @@ int main(int argc, char **argv) {
         close(listen_fd);
         return 1;
     }
-    g_listen_fd = listen_fd;
 
     g_mdns_fd = mdns_start(cfg_instance, cfg_hostname, (uint16_t)cfg_listen_port,
                            cfg_addr, cfg_uuid);
@@ -1625,10 +1522,14 @@ int main(int argc, char **argv) {
 
         /* A client that stops polling would otherwise hold the scanner's
          * single control session, and the device then answers -NG 401 to
-         * everyone until it times out.  Give the session back. */
+         * everyone until it times out.  Give the session back.  The worker
+         * owns its session while it runs, so never touch that one. */
         for (int i = 0; i < MAX_JOBS; i++) {
             escl_job *j = &jobs[i];
 
+            if (j->scan_state == SCAN_RUNNING) {
+                continue;
+            }
             if (j->id && j->net_open && j->last_use &&
                 time(NULL) - j->last_use >= JOB_IDLE_RELEASE) {
                 kmnet_close(&j->net);

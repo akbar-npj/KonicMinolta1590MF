@@ -15,6 +15,10 @@ BINDIR  = $(PREFIX)/bin
 CC      ?= cc
 CFLAGS  ?= -O2 -Wall -Wextra -std=c11
 CPPFLAGS += -D_GNU_SOURCE
+# The scanner runs in a worker thread so the HTTP side stays responsive while
+# a sheet is being scanned.
+LDLIBS  += -pthread
+CFLAGS  += -pthread
 
 ifeq ($(DEBUG),1)
 CFLAGS += -g -O0 -fsanitize=address,undefined
