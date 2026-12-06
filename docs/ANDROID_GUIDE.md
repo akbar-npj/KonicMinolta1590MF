@@ -22,20 +22,38 @@ This is the easiest and most practical approach. No apps, drivers, or APKs are n
 
 ### How it works:
 1. Modern Android devices (Android 8.0 Oreo and newer) have the **Default Print Service** pre-installed in the OS, which natively supports **Mopria / IPP Everywhere**.
-2. When our open-source driver is installed on any Linux computer or Raspberry Pi on your local network:
+2. When our open-source driver is installed on any Linux computer or Raspberry Pi on your local network, run:
    ```bash
-   # Enable network printer sharing in CUPS
-   sudo cupsctl --share-printers --remote-any
-   sudo lpadmin -p KM_pagepro_1590MF -o printer-is-shared=true
+   sudo ./android-gateway.sh KM_pagepro_1590MF_net
    ```
-3. CUPS broadcasts the printer via mDNS / DNS-SD (Avahi / Bonjour).
+   This enables CUPS sharing, listens on the LAN, opens `ipp` (631/tcp) and
+   `mdns` (5353/udp) in firewalld, and prints the advertised endpoint.
+   Equivalently, by hand:
+   ```bash
+   sudo cupsctl --share-printers --remote-any
+   sudo lpadmin -p KM_pagepro_1590MF_net -o printer-is-shared=true
+   ```
+3. CUPS broadcasts the printer via mDNS / DNS-SD (Avahi / Bonjour) with
+   `mopria-certified=1.3`, `URF=V1.4,...` and
+   `pdl=application/pdf,application/postscript,image/jpeg,image/png,image/pwg-raster,image/urf`.
+
+### Important: choose the CUPS entry
+Android will typically show **two** entries:
+- the printer's own raw IPP service (`pdl=application/vnd.brother-hbp`) — this
+  **cannot** accept PDF and will fail; and
+- the CUPS gateway, whose model ends in **"Open Source Driver"** — this is the
+  one to use.
+
+The gateway path was verified on hardware: an IPP `Print-Job` with
+`document-format=application/pdf` to `KM_pagepro_1590MF_net` returned
+`successful-ok` and the job completed.
 
 ### On your Android Phone:
 1. Ensure your phone is connected to the same Wi-Fi network.
 2. Go to **Settings** → **Connected devices** → **Connection preferences** → **Printing** → **Default Print Service** (make sure it is toggled **ON**).
 3. Open any app on Android (Chrome, Google Docs, Gmail, WhatsApp, Photo Gallery).
 4. Tap **Share / Menu** → **Print**.
-5. Tap the printer dropdown at the top: `KM_pagepro_1590MF` will appear automatically!
+5. Tap the printer dropdown at the top: choose **KONICA MINOLTA pagepro 1590MF Open Source Driver**.
 6. Select your paper size and tap **Print**. The Linux CUPS server will render the PDF with our native `rastertokm1590mf` engine and feed it to the printer.
 
 ---

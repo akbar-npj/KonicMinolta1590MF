@@ -282,13 +282,45 @@ km1590-scan --list-devices
 
 ## 8. Android Integration
 
-With the reverse-engineered source code in this repository, you can print and scan from Android devices in several ways:
-1. **Zero-Install (Local Wi-Fi Network)**: Once installed on a Linux PC or Raspberry Pi with CUPS sharing enabled (`cupsctl --share-printers`), all modern Android devices running the built-in **Default Print Service (Mopria)** discover the printer automatically over Wi-Fi! No apps needed on the phone.
-2. **Native Android App (APK / NDK)**: Build a custom `android.printservice.PrintService` plugin by compiling our C++ Brother 1030 compression engine (`line.cc`, `job.cc`) with the **Android NDK** to print over Wi-Fi (Port 9100) or USB OTG.
-3. **Termux on Android**: Run our C++ and Python tools natively inside Termux on Android ARM64.
+Android's built-in **Default Print Service (Mopria / IPP Everywhere)** speaks
+IPP and sends **PDF** (or PWG-Raster). The pagepro 1590MF is a host-based GDI
+engine with no PDF/PWG rasterizer, so it cannot print those directly — but CUPS
+on a Linux host can act as the IPP Everywhere gateway: it accepts the PDF,
+converts it with `rastertokm1590mf` into Brother 1030 raster, and forwards that
+to the printer. No app is needed on the phone.
+
+```bash
+sudo ./android-gateway.sh KM_pagepro_1590MF_net
+```
+
+That enables CUPS sharing, listens on the LAN, opens `ipp`/`mdns` in firewalld,
+and prints the advertised IPP endpoint. On the phone: **Settings → Connected
+devices → Connection preferences → Printing → Default Print Service**, then
+pick the entry whose model ends in **"Open Source Driver"**.
+
+Android will usually also list the printer's own raw IPP service
+(`pdl=application/vnd.brother-hbp`); that one cannot accept PDF, so choose the
+CUPS entry instead.
+
+This path is verified: an IPP `Print-Job` with
+`document-format=application/pdf` to `KM_pagepro_1590MF_net` completed
+successfully, and the CUPS advertisement carries
+`mopria-certified=1.3`, `URF=V1.4,...` and
+`pdl=application/pdf,...,image/pwg-raster,image/urf`.
+
+Other options:
+1. **Native Android App (APK / NDK)**: build a custom
+   `android.printservice.PrintService` plugin with our C++ 1030 engine
+   (`line.cc`, `job.cc`) via the **Android NDK**, printing over Wi-Fi
+   (port 9100) or USB OTG — no Linux host required.
+2. **Termux on Android**: run our C++ and Python tools natively on ARM64.
 
 👉 For detailed architecture, Android Studio NDK integration, and USB OTG code examples, see:
 **[Android Integration Guide (docs/ANDROID_GUIDE.md)](docs/ANDROID_GUIDE.md)**
+
+Note: sharing CUPS exposes port 631 on every interface in the firewalld zone.
+If you only want it on the printer's network, move that interface to a separate
+zone (or use a rich rule) instead of adding `ipp` to `public`.
 
 ---
 
