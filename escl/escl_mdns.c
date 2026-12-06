@@ -190,72 +190,100 @@ enum {
     SET_SRV    = 1u << 1,
     SET_TXT    = 1u << 2,
     SET_A      = 1u << 3,
-    SET_ENUM   = 1u << 4,
-    SET_ALL    = 0x1F
+    SET_ENUM   = 1u << 4
 };
 
-static size_t build(uint8_t *p, size_t cap, unsigned set) {
-    size_t off = 12;
-    int answers = 0;
+/* Emit one record set into whichever section the caller is filling. */
+static size_t emit_set(uint8_t *p, size_t cap, size_t off, unsigned set,
+                       uint16_t *count) {
+    *count = 0;
 
     if (set & SET_ENUM) {
         off = emit_ptr(p, cap, off, g_enum, "_uscan._tcp.local");
         if (off == 0) {
             return 0;
         }
-        answers++;
+        (*count)++;
     }
     if (set & SET_PTR) {
         off = emit_ptr(p, cap, off, "_uscan._tcp.local", g_service);
         if (off == 0) {
             return 0;
         }
-        answers++;
+        (*count)++;
     }
     if (set & SET_SRV) {
         off = emit_srv(p, cap, off);
         if (off == 0) {
             return 0;
         }
-        answers++;
+        (*count)++;
     }
     if (set & SET_TXT) {
         off = emit_txt(p, cap, off);
         if (off == 0) {
             return 0;
         }
-        answers++;
+        (*count)++;
     }
     if (set & SET_A) {
         off = emit_a(p, cap, off);
         if (off == 0) {
             return 0;
         }
-        answers++;
+        (*count)++;
+    }
+    return off;
+}
+
+/* A DNS response has separate answer and additional sections, and clients are
+ * entitled to discard answer records that do not correspond to the question.
+ * SRV/TXT/A therefore have to travel in the additional section, or the client
+ * sees the PTR and can never resolve the instance. */
+static size_t build(uint8_t *p, size_t cap, unsigned aset, unsigned addset) {
+    size_t off = 12;
+    uint16_t ancount = 0;
+    uint16_t arcount = 0;
+
+    off = emit_set(p, cap, off, aset, &ancount);
+    if (off == 0) {
+        return 0;
+    }
+    off = emit_set(p, cap, off, addset, &arcount);
+    if (off == 0) {
+        return 0;
     }
 
     p[0] = 0;
     p[1] = 0;
-    put16(p + 2, 0x8400);          /* response, authoritative */
-    put16(p + 4, 0);               /* qdcount */
-    put16(p + 6, (uint16_t)answers);
-    put16(p + 8, 0);               /* nscount */
-    put16(p + 10, 0);              /* arcount */
+    put16(p + 2, 0x8400);      /* response, authoritative */
+    put16(p + 4, 0);           /* qdcount */
+    put16(p + 6, ancount);
+    put16(p + 8, 0);           /* nscount */
+    put16(p + 10, arcount);
     return off;
 }
 
-static void send_packet(int fd, unsigned set) {
+/* `unicast` is non-NULL when the querier set the QU bit and asked for a direct
+ * reply; otherwise the answer is multicast to the group. */
+static void send_packet(int fd, unsigned aset, unsigned addset,
+                        const struct sockaddr_in *unicast) {
     uint8_t pkt[PKT_MAX];
-    size_t n = build(pkt, sizeof(pkt), set);
+    size_t n = build(pkt, sizeof(pkt), aset, addset);
     struct sockaddr_in dst;
 
     if (n == 0) {
         return;
     }
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(MDNS_PORT);
-    dst.sin_addr.s_addr = inet_addr(MDNS_ADDR);
+
+    if (unicast) {
+        dst = *unicast;
+    } else {
+        memset(&dst, 0, sizeof(dst));
+        dst.sin_family = AF_INET;
+        dst.sin_port = htons(MDNS_PORT);
+        dst.sin_addr.s_addr = inet_addr(MDNS_ADDR);
+    }
     (void)sendto(fd, pkt, n, 0, (struct sockaddr *)&dst, sizeof(dst));
 }
 
@@ -341,7 +369,6 @@ void mdns_poll(int fd) {
 
         for (int i = 0; i < qd && off < (size_t)n; i++) {
             char qname[256];
-            unsigned set = 0;
             uint16_t qtype;
 
             if (!read_name(pkt, (size_t)n, off, qname, sizeof(qname))) {
@@ -352,43 +379,59 @@ void mdns_poll(int fd) {
                 break;
             }
             qtype = (uint16_t)((pkt[off] << 8) | pkt[off + 1]);
+            /* Top bit of the class field is the "unicast response requested"
+             * bit.  mDNSResponder sets it for one-shot lookups. */
+            int want_unicast = (pkt[off + 2] & 0x80) != 0;
             off += 4; /* qtype + qclass */
 
+            unsigned aset = 0;
+            unsigned addset = 0;
+
             if (strcasecmp(qname, g_enum) == 0) {
-                set = SET_ENUM;
+                aset = SET_ENUM;
+                addset = SET_PTR | SET_SRV | SET_TXT | SET_A;
             } else if (strcasecmp(qname, "_uscan._tcp.local") == 0) {
-                set = SET_PTR | SET_SRV | SET_TXT | SET_A;
+                if (qtype == T_ANY) {
+                    aset = SET_PTR | SET_SRV | SET_TXT | SET_A;
+                } else if (qtype == T_PTR) {
+                    aset = SET_PTR;
+                    addset = SET_SRV | SET_TXT | SET_A;
+                } else if (qtype == T_SRV) {
+                    aset = SET_SRV;
+                    addset = SET_A;
+                } else if (qtype == T_TXT) {
+                    aset = SET_TXT;
+                    addset = SET_A;
+                } else if (qtype == T_A) {
+                    aset = SET_A;
+                }
             } else if (strcasecmp(qname, g_service) == 0) {
-                set = SET_SRV | SET_TXT | SET_A;
+                if (qtype == T_ANY) {
+                    aset = SET_SRV | SET_TXT | SET_A;
+                } else if (qtype == T_SRV) {
+                    aset = SET_SRV;
+                    addset = SET_A;
+                } else if (qtype == T_TXT) {
+                    aset = SET_TXT;
+                    addset = SET_A;
+                } else if (qtype == T_A) {
+                    aset = SET_A;
+                }
             } else if (strcasecmp(qname, g_host) == 0) {
-                set = SET_A;
+                aset = SET_A;
             } else {
                 continue;
             }
 
-            if (qtype == T_ANY) {
-                /* keep the whole set */
-            } else if (qtype == T_PTR) {
-                set &= SET_ENUM | SET_PTR;
-            } else if (qtype == T_SRV) {
-                set &= SET_SRV | SET_A;
-            } else if (qtype == T_TXT) {
-                set &= SET_TXT | SET_A;
-            } else if (qtype == T_A) {
-                set &= SET_A;
-            } else {
-                set = 0;
-            }
-
-            if (set) {
-                send_packet(fd, set);
+            if (aset || addset) {
+                send_packet(fd, aset, addset, want_unicast ? &from : NULL);
             }
         }
     }
 }
 
 void mdns_announce(int fd) {
-    send_packet(fd, SET_ALL);
+    send_packet(fd, SET_PTR | SET_SRV | SET_TXT | SET_A, 0, NULL);
 }
 
 /* ---- setup ------------------------------------------------------------ */
