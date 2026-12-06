@@ -51,6 +51,7 @@ static const char *cfg_hostname = "km1590mf.local";
 static uint32_t cfg_addr;      /* host byte order */
 static int cfg_verbose;
 static int cfg_jpeg_color;
+static int cfg_force_source = -1;  /* -1 honour request, 0 platen, 1 adf */
 static char cfg_uuid[40];
 
 /* ---- jobs ------------------------------------------------------------- */
@@ -454,6 +455,13 @@ static int parse_settings(const char *body, size_t len, escl_job *j) {
         }
     }
 
+    /* Some clients re-apply their own default source regardless of what the
+     * user picked in the UI, which makes flatbed scans come out of the feeder.
+     * -s overrides the request outright. */
+    if (cfg_force_source >= 0) {
+        j->p.source = cfg_force_source ? KM_SOURCE_ADF : KM_SOURCE_FLATBED;
+    }
+
     j->want_jpeg = 0;
     if (tag_str(tmp, "DocumentFormatExt", val, sizeof(val)) ||
         tag_str(tmp, "DocumentFormat", val, sizeof(val))) {
@@ -726,6 +734,17 @@ static void handle_conn(int fd) {
     if (cfg_verbose) {
         fprintf(stderr, "escl: %s %s (%zu body bytes)\n", req.method, req.path,
                 req.body_len);
+
+        /* Dump ScanSettings: the negotiated source, mode and format are the
+         * first thing to check when a scan comes back from the wrong place. */
+        if (req.body_len) {
+            fputs("escl: body: ", stderr);
+            for (size_t i = 0; i < req.body_len; i++) {
+                unsigned char c = (unsigned char)req.body[i];
+                fputc((c == '\n' || c == '\r' || c == '\t') ? ' ' : c, stderr);
+            }
+            fputc('\n', stderr);
+        }
     }
 
     if (strcmp(req.method, "GET") == 0 &&
@@ -755,6 +774,13 @@ static void handle_conn(int fd) {
         }
         j->state = JOB_PENDING;
         active_job = (int)(j - jobs);
+        if (cfg_verbose) {
+            fprintf(stderr, "escl: job %d: %s, %s, %ddpi, %dx%d px\n", j->id,
+                    j->p.source == KM_SOURCE_ADF ? "adf" : "platen",
+                    j->p.mode == KM_MODE_COLOR ? "colour" :
+                    j->p.mode == KM_MODE_GRAY ? "gray" : "lineart",
+                    j->p.resolution, j->p.right, j->p.bottom);
+        }
         snprintf(loc, sizeof(loc), "Location: http://%s:%d/eSCL/ScanJobs/%d\r\n",
                  cfg_hostname, cfg_listen_port, j->id);
         respond(fd, 201, "Created", "text/plain", "", 0, loc);
@@ -910,6 +936,9 @@ static void usage(const char *argv0) {
             "  -j        serve JPEG requests as colour captures (compatibility\n"
             "            fallback for clients that ask for image/jpeg in a\n"
             "            grayscale or line-art mode; costs fidelity)\n"
+            "  -s src    force the input source: 'platen' or 'adf'.  Some apps\n"
+            "            send their own default source whatever the user picked\n"
+            "            in the UI; this ignores the request entirely\n"
             "  -v        verbose\n"
             "\n"
             "The shim needs no libusb, libjpeg or SANE: it reaches the scanner\n"
@@ -927,7 +956,7 @@ int main(int argc, char **argv) {
 
     signal(SIGPIPE, SIG_IGN);
 
-    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vj")) != -1) {
+    while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vjs:")) != -1) {
         switch (opt) {
         case 'H': cfg_scanner_host = optarg; break;
         case 'P': cfg_scanner_port = atoi(optarg); break;
@@ -936,6 +965,18 @@ int main(int argc, char **argv) {
         case 'h': cfg_hostname = optarg; break;
         case 'v': cfg_verbose = 1; break;
         case 'j': cfg_jpeg_color = 1; break;
+        case 's':
+            if (strcasecmp(optarg, "platen") == 0 ||
+                strcasecmp(optarg, "flatbed") == 0) {
+                cfg_force_source = 0;
+            } else if (strcasecmp(optarg, "adf") == 0 ||
+                       strcasecmp(optarg, "feeder") == 0) {
+                cfg_force_source = 1;
+            } else {
+                fprintf(stderr, "escl: -s takes platen or adf, not '%s'\n", optarg);
+                return 2;
+            }
+            break;
         case 'a': {
             struct in_addr in;
             if (inet_pton(AF_INET, optarg, &in) == 1) {
@@ -1001,6 +1042,11 @@ int main(int argc, char **argv) {
             cfg_listen_port, cfg_scanner_host, cfg_scanner_port, cfg_hostname,
             (cfg_addr >> 24) & 0xFF, (cfg_addr >> 16) & 0xFF,
             (cfg_addr >> 8) & 0xFF, cfg_addr & 0xFF);
+
+    if (cfg_force_source >= 0) {
+        fprintf(stderr, "escl: input source forced to %s\n",
+                cfg_force_source ? "adf" : "platen");
+    }
 
     if (mdns_fd >= 0) {
         mdns_announce(mdns_fd);

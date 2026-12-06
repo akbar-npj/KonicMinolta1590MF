@@ -109,6 +109,7 @@ Options:
 | `-n name` | mDNS service instance name |
 | `-h name` | mDNS host name (default `km1590mf.local`) |
 | `-j` | serve JPEG requests as colour captures (see §3.4) |
+| `-s platen` / `-s adf` | ignore the source in the request and always scan the glass or the feeder (see §3.5) |
 | `-v` | log every request |
 
 The advertised address defaults to the **route to the printer**, not the
@@ -207,7 +208,31 @@ Two caveats for third-party eSCL clients:
   scans keep their requested mode and stay grayscale or line-art. Without `-j`
   the behaviour above is unchanged.
 
-### 3.5 Install as a service
+### 3.5 When the app insists on the feeder
+
+Some clients send their own default `<pwg:InputSource>` whatever the user picked
+in the UI. OpenAirScan, for example, offers a Flatbed/Feeder selector but posted
+`Feeder` even with Flatbed chosen, so a page on the glass came out of the ADF
+(or, with an empty feeder, failed as "no document"). The shim cannot fix that
+from the client side, so it can ignore the request instead:
+
+```bash
+./escl_shim -H 192.168.1.100 -s platen    # always scan the glass
+./escl_shim -H 192.168.1.100 -s adf       # always scan the feeder
+```
+
+With `-v` the log shows both what the client asked for and what was used:
+
+```
+escl: body: ... <pwg:InputSource>Feeder</pwg:InputSource> ...
+escl: job 1: platen, lineart, 300dpi, 2480x3508 px
+```
+
+The override is a startup option, not a per-request one, so a client that
+genuinely switches sources needs the shim restarted (or run two instances on
+different `-p` ports).
+
+### 3.6 Install as a service
 
 ```bash
 sudo make -C escl install
@@ -261,6 +286,10 @@ path instead, note that the scanner emits 1 = black.
 Confirm you are on a build that treats `0x82` as end-of-page — see
 `docs/REVERSE_ENGINEERING.md` §3.5. The `\x1bD` document-check command is
 unusable on this model and must not be used.
+
+**A flatbed scan comes out of the feeder (or fails with no document).**
+The app is sending `Feeder` regardless of its own UI. Run the shim with
+`-s platen`; see §3.5.
 
 **Printing works, scanning returns 503.**
 The shim could not reach `host:54921`. Test with
