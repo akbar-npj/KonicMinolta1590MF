@@ -164,9 +164,12 @@ static size_t emit_txt(uint8_t *p, size_t cap, size_t off) {
     size_t l;
 
     /* Real eSCL devices publish uuid, adminurl and representation; some
-     * clients key off them even though the spec marks them optional. */
-    snprintf(adminurl, sizeof(adminurl), "adminurl=http://%s:%u/",
-             g_host, (unsigned)g_port);
+     * clients key off them even though the spec marks them optional.  Give
+     * adminurl as a literal address: Android apps that follow it cannot
+     * resolve a .local name through the system resolver. */
+    snprintf(adminurl, sizeof(adminurl), "adminurl=http://%u.%u.%u.%u:%u/",
+             (g_addr >> 24) & 0xFF, (g_addr >> 16) & 0xFF,
+             (g_addr >> 8) & 0xFF, g_addr & 0xFF, (unsigned)g_port);
 
     snprintf(keys[nkeys++], sizeof(keys[0]), "txtvers=1");
     snprintf(keys[nkeys++], sizeof(keys[0]), "vers=2.0");
