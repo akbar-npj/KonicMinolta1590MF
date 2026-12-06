@@ -754,8 +754,10 @@ static int job_next(escl_job *j, sbuf *out, const char **ctype) {
         return 0;
     }
 
-    if (cfg_batch && j->p.source == KM_SOURCE_ADF && !j->want_jpeg &&
-        j->pages == 0) {
+    /* A batch is always a PDF: there is no multi-page JPEG.  That is no worse
+     * than the existing mono path, which already answers a JPEG request with
+     * a PDF because the scanner only emits JPEG in colour mode. */
+    if (cfg_batch && j->p.source == KM_SOURCE_ADF && j->pages == 0) {
         return job_batch(j, out, ctype);
     }
 
@@ -1210,7 +1212,7 @@ static void usage(const char *argv0) {
             "  -b        batch: an ADF job is scanned to completion and returned\n"
             "            as one multi-page PDF.  Off-spec, but it is the only way\n"
             "            clients that keep just one document per job save every\n"
-            "            page.  PDF output only; JPEG requests stay per-page\n"
+            "            page.  Always PDF, whatever format the client asked for\n"
             "  -v        verbose\n"
             "\n"
             "The shim needs no libusb, libjpeg or SANE: it reaches the scanner\n"
