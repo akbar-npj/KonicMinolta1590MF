@@ -197,6 +197,20 @@ start_service() {
 The shim binds `8080/tcp` (eSCL) and `5353/udp` (mDNS).  If `avahi-daemon` is
 also running it coexists — both set `SO_REUSEPORT`.
 
+Open 8080 on the LAN side, otherwise the scanner is advertised but every
+connection is dropped:
+
+```sh
+uci add firewall rule
+uci set firewall.@rule[-1].name='Allow-eSCL'
+uci set firewall.@rule[-1].src='lan'
+uci set firewall.@rule[-1].dest_port='8080'
+uci set firewall.@rule[-1].proto='tcp'
+uci set firewall.@rule[-1].target='ACCEPT'
+uci commit firewall
+/etc/init.d/firewall reload
+```
+
 Because the shim is stateless between jobs, it does not matter that the router
 reboots; clients simply rediscover the service.
 

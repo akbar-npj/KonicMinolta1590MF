@@ -116,6 +116,19 @@ default route. On a multihomed machine (VPN, Docker, a second Wi-Fi dongle)
 those differ, and advertising the wrong one makes the scanner invisible to
 clients on the printer's LAN. Use `-a` to override.
 
+**Open the port.** `android-gateway.sh` opens `ipp` (631) and `mdns`, which is
+all printing needs — it does not open the eSCL port, and without this the
+scanner is advertised but every connection is dropped:
+
+```bash
+sudo firewall-cmd --permanent --zone=public --add-port=8080/tcp
+sudo firewall-cmd --reload
+```
+
+Symptom if you skip it: the service shows up in `avahi-browse` on the server,
+but the client cannot connect and Safari reports "couldn't connect to the
+server".
+
 ### 3.2 Verify before touching the Mac
 
 ```bash
@@ -229,6 +242,11 @@ Edit `ExecStart=` in the unit to match your printer address before enabling.
 Check `avahi-browse -rt _uscan._tcp` on the Mac. If it is empty there but works
 on the server, the two machines are on different L2 segments (mDNS does not
 cross routers). Advertise on the printer's network with `-a`.
+
+**Safari says "couldn't connect to the server" for `http://<server>:8080/`.**
+The shim is up but `8080/tcp` is closed in the firewall. This is the default on
+a Fedora host that only ran `android-gateway.sh`, which opens 631 and 5353 but
+not the eSCL port. See §3.1.
 
 **"Scanner is busy" / jobs hang.**
 Only one eSCL job can drive the scanner at a time. A previous job may still
