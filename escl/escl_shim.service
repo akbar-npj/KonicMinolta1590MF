@@ -1,0 +1,23 @@
+[Unit]
+Description=km1590mf eSCL (AirScan) shim for KONICA MINOLTA pagepro 1590MF
+Documentation=file:///usr/local/share/doc/km1590mf/APPLE_GUIDE.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Point -H at the printer.  Add -p if 8080 is taken, and -a if the shim
+# should advertise a specific interface instead of the route to the printer.
+ExecStart=/usr/local/bin/escl_shim -H 192.168.1.100
+Restart=on-failure
+RestartSec=5
+
+# The shim needs no privileges beyond binding 8080/tcp and 5353/udp.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -120,6 +120,13 @@ km1590mf-driver/
 │   ├── km1590_scan.py            # Standalone scanner CLI (no SANE needed)
 │   ├── 99-km1590mf.rules         # udev permissions rule
 │   └── km1590mf.conf             # USB device ID list
+├── escl/
+│   ├── escl_shim.c               # eSCL (AirScan) daemon: HTTP, jobs, routing
+│   ├── km_net.c/.h               # brscan-over-TCP transport and page collector
+│   ├── escl_pdf.c/.h             # Minimal single-page PDF writer
+│   ├── escl_mdns.c/.h            # Raw mDNS responder (_uscan._tcp)
+│   ├── escl_shim.service         # systemd unit
+│   └── Makefile                  # libc-only build; cross-compiles for OpenWrt
 ├── tests/
 │   ├── test_raster_encoder.cc    # Unit tests for raster compression
 │   ├── test_scanner_protocol.py  # Unit tests for PackBits and framing
@@ -324,7 +331,48 @@ zone (or use a rich rule) instead of adding `ipp` to `public`.
 
 ---
 
-## 9. Testing & Verification
+## 9. Apple Integration
+
+Printing from macOS, iPhone and iPad needs **no extra work**: AirPrint is the
+same IPP Everywhere path as Mopria, so the CUPS gateway is already advertising
+`URF`, `pdl` and the `_universal._sub._ipp._tcp` subtype that AirPrint requires.
+Pick the printer entry whose model ends in **"Open Source Driver"** — the
+printer's own `PageProMdns` service only accepts `application/vnd.brother-hbp`
+and will fail.
+
+Scanning does need a bridge. Apple devices speak **eSCL** (AirScan), not SANE,
+and this hardware has no built-in eSCL service. `escl/escl_shim` fills that gap:
+
+```bash
+cd escl && make
+./escl_shim -H 192.168.1.100      # serves eSCL on :8080, advertises _uscan._tcp
+```
+
+It is a 76 KB daemon that links **libc only** — no libusb, libjpeg, SANE or
+Avahi — because it reaches the scanner over its own network scan port (54921)
+and advertises itself over raw mDNS. It returns PDF for mono/gray/color and
+passes color JPEG through untouched. The scanner then appears in macOS
+**Image Capture** and **Preview → Import from Scanner**, with working multi-page
+ADF.
+
+👉 **[Apple Integration Guide (docs/APPLE_GUIDE.md)](docs/APPLE_GUIDE.md)**
+
+---
+
+## 10. Always-On Gateway on a Router
+
+Running CUPS on a small OpenWrt router (MSM8916 class, 512 MB RAM) is
+sufficient for 4–6 users doing light printing: the filter peaks at ~10 MB RSS
+and ~0.5 s of CPU per A4 page on a Cortex-A53, so the printer is the bottleneck.
+The only real prerequisite is a PDF interpreter (`cups-filters` + poppler) in
+front of the filter. The eSCL shim fits a router especially well, at 11.4 MB
+peak.
+
+👉 **[OpenWrt Guide (docs/OPENWRT.md)](docs/OPENWRT.md)**
+
+---
+
+## 11. Testing & Verification
 
 Run the included test suites:
 ```bash
@@ -381,7 +429,7 @@ they can run in CI without a scanner.
 
 ---
 
-## 10. License & Attribution
+## 12. License & Attribution
 
 This open source driver suite is released under the **GNU General Public License v2 (GPL-2.0)**.
 

@@ -35,3 +35,5 @@ __pycache__/
 *.swp
 *.swo
 *~
+escl/escl_shim
+*.d

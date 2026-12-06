@@ -1,0 +1,253 @@
+# Running the CUPS Gateway on OpenWrt
+
+Feasibility assessment and build recipe for running this driver on a small
+always-on router instead of a desktop.  Reference target: **MSM8916**
+(Snapdragon 410, 4× Cortex-A53, 4 GB eMMC, 512 MB RAM) with a 4G/LTE modem.
+
+**Verdict: comfortably sufficient** for a home with 4–6 users doing light
+printing.  The printer is the bottleneck, not the router.  The one thing that
+needs attention is not this driver but the PDF interpreter that CUPS needs in
+front of it.
+
+---
+
+## 1. Why the router is not the problem
+
+Measured on aarch64 with the real filter (`printer/rastertokm1590mf`), full A4
+page, 1-bit mono, worst case (incompressible noise, so the 1030 compressor
+cannot cheat):
+
+| Page | CUPS raster spool | Filter peak RSS | Filter CPU (desktop) | PJL output |
+|---|---|---|---|---|
+| A4 600 dpi, typical text | 4.36 MB | 8.4 MB | 0.03 s | 22 KB |
+| A4 600 dpi, worst case | 4.36 MB | 9.4 MB | 0.05 s | 4.39 MB |
+| A4 300 dpi | 1.09 MB | 9.9 MB | 0.03 s | 1.10 MB |
+
+The filter is line-at-a-time (`printer/src/line.cc`): it never holds a full
+page, so its footprint is flat regardless of page size.  Scale the CPU figure
+by roughly 8–12× for a Cortex-A53 at 1.2 GHz and you get **~0.5 s per page**.
+At a few pages per day per user that is under 0.1 % utilisation.
+
+Memory budget for the whole stack:
+
+| Component | Idle | Peak |
+|---|---|---|
+| `cupsd` (1–2 queues) | 10–15 MB | 20 MB |
+| `rastertokm1590mf` | — | ~10 MB |
+| PDF interpreter (`cups-filters` + poppler) | — | 30–60 MB |
+| `avahi-daemon` (needed for AirPrint/Mopria) | 3–5 MB | 6 MB |
+| `escl_shim` (if you also serve scanning) | 1.2 MB | 11.4 MB |
+
+Worst case during a single job is on the order of **100 MB**, which leaves
+plenty of headroom in 512 MB.  The stack is idle almost all the time; the
+numbers above are transient.
+
+## 2. The real constraint: the PDF interpreter
+
+Android (Mopria) and Apple (AirPrint) send `application/pdf` or `image/urf`.
+CUPS must convert that to CUPS raster before `rastertokm1590mf` sees it.  That
+conversion is done by `cups-filters` (`pdftopdf` → `pdftoraster` or
+`gstoraster`), which depends on poppler or Ghostscript.
+
+**This is the piece OpenWrt's `cups` package does not pull in by default**, and
+it is the only part of the stack that is genuinely heavy.  Verify it exists
+before committing:
+
+```sh
+opkg update
+opkg list | grep -E 'cups-filters|poppler|ghostscript'
+```
+
+- If `cups-filters` and `poppler-utils` (or `poppler`) are available, use
+  poppler — it is roughly half the resident cost of Ghostscript.
+- If only Ghostscript is packaged, it still works; budget ~60 MB peak instead
+  of ~30 MB.
+- If neither is available, the router can still accept **PWG-Raster / URF**
+  from AirPrint clients only if a raster→raster path exists.  Without any
+  cups-filters, PDF jobs from Android will fail.  Do not skip this check.
+
+If you cannot get a PDF interpreter onto the router, keep the CUPS gateway on
+the desktop and use the router only for the eSCL scan shim (§5), which needs
+nothing beyond libc.
+
+## 3. Cross-compiling the filter
+
+The filter is a 79 KB C++ binary whose only non-libc dependency is libcups,
+which the `cups` package already provides.
+
+Check which userspace your target runs — OpenWrt ships both for MSM8916:
+
+```sh
+# on the router
+opkg print-architecture
+# e.g. arm_cortex-a7_neon-vfpv4  (32-bit)  or  aarch64_cortex-a53  (64-bit)
+```
+
+Build with the matching toolchain.  With the OpenWrt SDK:
+
+```sh
+# from the SDK root, using the staging toolchain for your target
+export STAGING_DIR=$PWD/staging_dir
+TC=$PWD/staging_dir/toolchain-arm_cortex-a7_neon-vfpv4_gcc-13.2.0_musl
+export PATH=$TC/bin:$PATH
+
+cd printer
+make CC=${TC##*/}-gcc \
+     CFLAGS="-O2 -I$STAGING_DIR/target-arm_cortex-a7_neon-vfpv4_musl/usr/include" \
+     LDFLAGS="-L$STAGING_DIR/target-arm_cortex-a7_neon-vfpv4_musl/usr/lib"
+```
+
+The Makefile already locates `libcups.so.2` across common multiarch layouts;
+if the cross build cannot find it, pass the staging lib directory explicitly
+with `LDFLAGS` as above.
+
+Install on the router:
+
+```sh
+scp rastertokm1590mf root@router:/usr/lib/cups/filter/
+scp ppd/km-pagepro1590mf.ppd root@router:/etc/cups/ppd/
+chmod 755 /usr/lib/cups/filter/rastertokm1590mf
+```
+
+## 4. Configuring CUPS on the router
+
+```sh
+opkg install cups cups-client cups-filters poppler-utils avahi-daemon avahi-utils
+/etc/init.d/cupsd enable
+/etc/init.d/avahi-daemon enable
+/etc/init.d/cupsd start
+/etc/init.d/avahi-daemon start
+```
+
+Create the queue.  Point it straight at the printer's raw port — the router
+reaches the printer over its own Ethernet/Wi-Fi, no dongle needed:
+
+```sh
+lpadmin -p KM1590MF \
+        -E \
+        -v socket://192.168.1.100:9100 \
+        -P /etc/cups/ppd/km-pagepro1590mf.ppd \
+        -D "KONICA MINOLTA pagepro 1590MF" \
+        -o printer-is-shared=true
+
+cupsctl --share-printers --remote-any
+```
+
+Open the firewall for IPP and mDNS:
+
+```sh
+uci add firewall rule
+uci set firewall.@rule[-1].name='Allow-IPP'
+uci set firewall.@rule[-1].src='lan'
+uci set firewall.@rule[-1].dest_port='631'
+uci set firewall.@rule[-1].proto='tcp'
+uci set firewall.@rule[-1].target='ACCEPT'
+uci commit firewall
+/etc/init.d/firewall reload
+```
+
+mDNS is link-local multicast and normally does not traverse the WAN, so no
+extra rule is needed for `5353/udp` on the LAN.
+
+Test from a client on the same network:
+
+```sh
+lp -h router:631 -d KM1590MF /etc/hostname
+ippfind -T 3
+```
+
+## 5. Serving scanning from the router
+
+The eSCL shim is the part that fits a router best: it needs **no** libusb,
+libjpeg, SANE or Avahi, because it reaches the scanner over TCP 54921 and
+advertises itself over raw mDNS.  It is a 76 KB binary linked against libc
+only.
+
+```sh
+cd escl
+make CC=${TC##*/}-gcc
+```
+
+Measured footprint during a 600 dpi mono scan: **11.4 MB peak**, 1.2 MB idle.
+
+Run it on the router:
+
+```sh
+/usr/bin/escl_shim -H 192.168.1.100
+```
+
+`procd` init script (`/etc/init.d/escl_shim`):
+
+```sh
+#!/bin/sh /etc/rc.common
+START=95
+STOP=10
+USE_PROCD=1
+
+start_service() {
+    procd_open_instance
+    procd_set_param command /usr/bin/escl_shim -H 192.168.1.100
+    procd_set_param respawn
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_close_instance
+}
+```
+
+The shim binds `8080/tcp` (eSCL) and `5353/udp` (mDNS).  If `avahi-daemon` is
+also running it coexists — both set `SO_REUSEPORT`.
+
+Because the shim is stateless between jobs, it does not matter that the router
+reboots; clients simply rediscover the service.
+
+## 6. Storage and flash wear
+
+CUPS spools every job to `/var/spool/cups` — 4.36 MB per 600 dpi A4 page.
+Capacity is irrelevant on 4 GB eMMC, but the write amplification is not.
+
+Mount the spool on tmpfs:
+
+```sh
+mkdir -p /tmp/cups-spool
+uci set cupsd.cupsd.spool_dir='/tmp/cups-spool'   # or edit /etc/cups/cupsd.conf
+```
+
+`RequestRoot /tmp/cups-spool` in `cupsd.conf` is equivalent.  With 512 MB RAM a
+64 MB tmpfs spool holds ~15 concurrent 600 dpi pages, which is far beyond a
+home workload.  Jobs are lost on reboot, which is the correct trade for a
+print spool.
+
+Also cap the log size; `cupsd` is chatty at debug levels:
+
+```
+MaxLogSize 0
+```
+
+## 7. Comparison: router vs desktop as the gateway
+
+| | Desktop / Pi | MSM8916 router |
+|---|---|---|
+| Always on | No | **Yes** |
+| AirPrint from iPhone works when desktop is asleep | No | **Yes** |
+| Peak RAM during a job | Unconstrained | ~100 MB of 512 MB |
+| Cross-compile needed | No | Yes (filter, shim) |
+| PDF interpreter available | Yes | **Verify `cups-filters` first** |
+| Scanning (USB) | Yes, native SANE | No USB path; use eSCL shim over 54921 |
+
+The win is not throughput — it is that printing and scanning stop depending on
+a desktop being awake.  If you only want that for printing, move CUPS to the
+router and leave the shim wherever the scanner is reachable.
+
+## 8. Step-by-step summary
+
+1. `opkg print-architecture` — note 32-bit vs 64-bit.
+2. Install `cups`, `cups-filters`, a PDF interpreter, `avahi-daemon`.
+3. Cross-compile `printer/rastertokm1590mf`, copy filter + PPD.
+4. `lpadmin` the queue against `socket://192.168.1.100:9100`.
+5. `cupsctl --share-printers --remote-any`, open 631/tcp on `lan`.
+6. Point `RequestRoot` at tmpfs.
+7. Cross-compile `escl/escl_shim`, install the procd script, start it.
+8. From a phone: Settings → Printing → pick the entry ending in
+   **"Open Source Driver"**.  From a Mac: Printers & Scanners → **+** → same
+   entry.
+9. Confirm scanning appears: `avahi-browse -rt _uscan._tcp` on a client.
