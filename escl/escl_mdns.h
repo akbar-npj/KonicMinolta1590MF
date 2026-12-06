@@ -14,10 +14,11 @@
 
 /* Start the responder.  `instance` is the human-readable service name,
  * `host` the DNS name to publish (e.g. "km1590mf.local"), `port` the HTTP
- * port the shim listens on.  `addr` is the IPv4 address to publish in host
- * byte order.  Returns the socket fd, or -1. */
+ * port the shim listens on, `addr` the IPv4 address to publish in host byte
+ * order and `uuid` the same UUID the eSCL capabilities report.  Returns the
+ * socket fd, or -1. */
 int mdns_start(const char *instance, const char *host, uint16_t port,
-               uint32_t addr);
+               uint32_t addr, const char *uuid);
 
 /* Handle pending queries.  Non-blocking. */
 void mdns_poll(int fd);

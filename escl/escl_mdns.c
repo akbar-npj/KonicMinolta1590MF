@@ -41,6 +41,7 @@ static char g_instance[128];   /* "KONICA MINOLTA pagepro 1590MF" */
 static char g_service[192];    /* "<instance>._uscan._tcp.local" */
 static char g_host[128];       /* "km1590mf.local" */
 static char g_enum[64];        /* "_services._dns-sd._udp.local" */
+static char g_uuid[40];
 static uint16_t g_port;
 static uint32_t g_addr;
 
@@ -150,27 +151,39 @@ static size_t emit_a(uint8_t *p, size_t cap, size_t off) {
 }
 
 static size_t emit_txt(uint8_t *p, size_t cap, size_t off) {
-    static const char *keys[] = {
-        "txtvers=1",
-        "vers=2.0",
-        "rs=eSCL",
-        "ty=KONICA MINOLTA pagepro 1590MF",
-        "mdl=pagepro 1590MF",
-        "mfg=KONICA MINOLTA",
-        "pdl=application/pdf,image/jpeg",
-        "cs=color,grayscale,binary",
-        "is=platen,adf",
-        "duplex=F",
-        "note=Open Source eSCL shim",
-    };
+    char keys[16][256];
+    char adminurl[192];
+    int nkeys = 0;
     size_t l;
+
+    /* Real eSCL devices publish uuid, adminurl and representation; some
+     * clients key off them even though the spec marks them optional. */
+    snprintf(adminurl, sizeof(adminurl), "adminurl=http://%s:%u/",
+             g_host, (unsigned)g_port);
+
+    snprintf(keys[nkeys++], sizeof(keys[0]), "txtvers=1");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "vers=2.0");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "rs=eSCL");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "ty=KONICA MINOLTA pagepro 1590MF");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "mdl=pagepro 1590MF");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "mfg=KONICA MINOLTA");
+    snprintf(keys[nkeys++], sizeof(keys[0]),
+             "pdl=application/pdf,image/jpeg");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "cs=color,grayscale,binary");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "is=platen,adf");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "duplex=F");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "uuid=%s", g_uuid);
+    snprintf(keys[nkeys++], sizeof(keys[0]), "%s", adminurl);
+    snprintf(keys[nkeys++], sizeof(keys[0]),
+             "representation=/eSCL/ScannerCapabilities");
+    snprintf(keys[nkeys++], sizeof(keys[0]), "note=Open Source eSCL shim");
 
     off = rr_head(p, cap, off, g_service, T_TXT, C_IN_FLUSH, MDNS_TTL, &l);
     if (off == 0) {
         return 0;
     }
 
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+    for (int i = 0; i < nkeys; i++) {
         size_t n = strlen(keys[i]);
         if (n > 255 || off + 1 + n > cap) {
             return 0;
@@ -424,7 +437,13 @@ void mdns_poll(int fd) {
             }
 
             if (aset || addset) {
-                send_packet(fd, aset, addset, want_unicast ? &from : NULL);
+                if (want_unicast) {
+                    send_packet(fd, aset, addset, &from);
+                }
+                /* Always multicast as well.  The QU bit is only a hint, and a
+                 * client that sets it while listening solely on the group
+                 * socket would otherwise never see the answer. */
+                send_packet(fd, aset, addset, NULL);
             }
         }
     }
@@ -437,7 +456,7 @@ void mdns_announce(int fd) {
 /* ---- setup ------------------------------------------------------------ */
 
 int mdns_start(const char *instance, const char *host, uint16_t port,
-               uint32_t addr) {
+               uint32_t addr, const char *uuid) {
     int fd;
     int one = 1;
     struct sockaddr_in sa;
@@ -447,6 +466,7 @@ int mdns_start(const char *instance, const char *host, uint16_t port,
     snprintf(g_service, sizeof(g_service), "%s._uscan._tcp.local", instance);
     snprintf(g_host, sizeof(g_host), "%s", host);
     snprintf(g_enum, sizeof(g_enum), "_services._dns-sd._udp.local");
+    snprintf(g_uuid, sizeof(g_uuid), "%s", uuid ? uuid : "");
     g_port = port;
     g_addr = addr;
 

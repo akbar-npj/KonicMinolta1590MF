@@ -989,7 +989,7 @@ int main(int argc, char **argv) {
     }
 
     mdns_fd = mdns_start(cfg_instance, cfg_hostname, (uint16_t)cfg_listen_port,
-                         cfg_addr);
+                         cfg_addr, cfg_uuid);
     if (mdns_fd < 0) {
         fprintf(stderr, "escl: mDNS unavailable (port 5353 in use?); "
                         "serving HTTP only\n");
