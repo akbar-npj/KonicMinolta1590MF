@@ -282,6 +282,12 @@ completion on the first `NextDocument` and answered with a single multi-page
 PDF, then 404. One document, one file, every page — no client-side merging
 involved.
 
+The switch is the **source in the request**, not the app: any client that names
+the feeder gets the batch, any client that names the glass keeps the one-page
+path. OpenAirScan therefore needs no per-app default — it already has a working
+selector, and forcing a source on it would override the choice. ScanAble is the
+exception, because it has no selector at all (§3.5, per-app default).
+
 It is off-spec (eSCL defines one document per call) and the answer is streamed:
 the response begins once the first sheet is scanned (~10 s) and each further
 page is flushed as it arrives, so the client never waits more than about one

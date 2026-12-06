@@ -874,6 +874,11 @@ static int job_next(escl_job *j, sbuf *out, const char **ctype, int fd) {
     /* A batch is always a PDF: there is no multi-page JPEG.  That is no worse
      * than the existing mono path, which already answers a JPEG request with
      * a PDF because the scanner only emits JPEG in colour mode. */
+    /* Keyed on the source in the request, not on the app: any client that
+     * names the feeder gets one multi-page PDF, and one that names the glass
+     * keeps the single-page path.  OpenAirScan has its own selector, so it is
+     * deliberately absent from client_defaults[] — forcing a source for it
+     * would break the choice it already makes. */
     if (cfg_batch && j->p.source == KM_SOURCE_ADF && j->pages == 0) {
         return job_batch(j, fd);
     }
