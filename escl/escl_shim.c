@@ -146,6 +146,7 @@ typedef struct {
     char method[16];
     char path[512];
     char query[256];
+    char ua[160];
     char *body;
     size_t body_len;
 } http_req;
@@ -281,6 +282,20 @@ static int read_request(int fd, http_req *r) {
                 if (strcasestr(line, "100-continue")) {
                     expect_continue = 1;
                 }
+            } else if (strncasecmp(line, "User-Agent:", 11) == 0) {
+                const char *v = line + 11;
+                const char *end = eol;
+                size_t n;
+
+                while (v < end && (*v == ' ' || *v == '\t')) {
+                    v++;
+                }
+                n = (size_t)(end - v);
+                if (n >= sizeof(r->ua)) {
+                    n = sizeof(r->ua) - 1;
+                }
+                memcpy(r->ua, v, n);
+                r->ua[n] = '\0';
             }
             line = eol + 2;
         }
@@ -734,6 +749,30 @@ static escl_job *current_job(void) {
 
 /* ---- routing ---------------------------------------------------------- */
 
+/* ---- per-client defaults ---------------------------------------------- */
+
+/* Some apps have no source selector at all, so the shim picks one for them.
+ * Matched case-insensitively against the request's User-Agent; an explicit -s
+ * or a tap on the control page still wins. */
+static const struct {
+    const char *ua;
+    int source;
+} client_defaults[] = {
+    { "scanable", KM_SOURCE_ADF },
+};
+
+static char g_last_ua[160];
+
+static int client_default_source(const char *ua) {
+    for (size_t i = 0;
+         i < sizeof(client_defaults) / sizeof(client_defaults[0]); i++) {
+        if (ua && *ua && strcasestr(ua, client_defaults[i].ua)) {
+            return client_defaults[i].source;
+        }
+    }
+    return -1;
+}
+
 /* ---- control page ----------------------------------------------------- */
 
 /* A client with no source or colour selector leaves the user with nothing to
@@ -777,6 +816,9 @@ static void control_page(int fd) {
             "<a class='b%s' href='/set?mode=gray'>Grayscale</a>"
             "<a class='b%s' href='/set?mode=colour'>Colour</a>"
             "<a class='b%s' href='/set?mode=auto'>Follow the app</a>"
+            "<h3>Clients</h3>"
+            "<p><small>ScanAble is always sent to the feeder; other apps keep "
+            "their own choice. Last request: <b>%s</b></small></p>"
             "<h3>Discovery</h3>"
             "<a class='b' href='/announce'>Re-announce on the network</a>"
             "<p><small>Changes apply to the next job. Black and white or "
@@ -785,7 +827,8 @@ static void control_page(int fd) {
             "app.</small>"
             "</p></body></html>",
             src, mode, on_src_platen, on_src_adf, on_src,
-            on_la, on_gray, on_col, on_mode) < 0) {
+            on_la, on_gray, on_col, on_mode,
+            *g_last_ua ? g_last_ua : "none yet") < 0) {
         sb_free(&s);
         respond_text(fd, 500, "Internal Server Error", "out of memory\n");
         return;
@@ -806,9 +849,22 @@ static void handle_conn(int fd) {
         return;
     }
 
+    if (*req.ua) {
+        size_t o = 0;
+
+        for (size_t i = 0; req.ua[i] && o + 1 < sizeof(g_last_ua); i++) {
+            char c = req.ua[i];
+            g_last_ua[o++] = (c == '<' || c == '>' || c == '&') ? '.' : c;
+        }
+        g_last_ua[o] = '\0';
+    }
+
     if (cfg_verbose) {
         fprintf(stderr, "escl: %s %s (%zu body bytes)\n", req.method, req.path,
                 req.body_len);
+        if (*req.ua) {
+            fprintf(stderr, "escl: user-agent: %s\n", req.ua);
+        }
 
         /* Dump ScanSettings: the negotiated source, mode and format are the
          * first thing to check when a scan comes back from the wrong place. */
@@ -846,6 +902,14 @@ static void handle_conn(int fd) {
         if (parse_settings(req.body ? req.body : "", req.body_len, j) < 0) {
             respond_text(fd, 400, "Bad Request", "bad ScanSettings\n");
             return;
+        }
+        /* An explicit -s or a control-page choice beats the per-app default. */
+        if (cfg_force_source < 0) {
+            int want = client_default_source(req.ua);
+
+            if (want >= 0) {
+                j->p.source = (km_source)want;
+            }
         }
         j->state = JOB_PENDING;
         active_job = (int)(j - jobs);

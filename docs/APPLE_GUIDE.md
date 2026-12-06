@@ -226,10 +226,17 @@ cases seen in practice:
   content type (Auto/Text/Photo), output format and crop; every job is posted as
   `<scan:ColorMode>RGB24</scan:ColorMode>`, so scans are always colour.
 
-**Let each app be itself.** OpenAirScan always posts `Feeder`, ScanAble always
-posts `Platen`. Start the shim with no `-s` and each app selects its own source:
-OpenAirScan drives the feeder, ScanAble drives the glass. This is the least
-surprising arrangement and needs no restarts.
+**Per-app default.** ScanAble has no source selector — its scan screen is DPI,
+content type, format and crop — and it always posts `Platen`. The shim
+recognises it from the `User-Agent` and sends it to the feeder, which is the
+one thing it needs a default for (it is also the only client here that handles
+multi-page jobs). OpenAirScan keeps its own selection, so it still drives the
+glass or the feeder as you choose. An explicit `-s` or a tap on the control
+page overrides both. The control page shows the last `User-Agent` seen, which
+is how to confirm the matching works.
+
+To add another client, extend `client_defaults[]` in `escl/escl_shim.c` — one
+line, matched case-insensitively as a substring of the User-Agent.
 
 If an app must be overridden, the shim can ignore the request:
 
