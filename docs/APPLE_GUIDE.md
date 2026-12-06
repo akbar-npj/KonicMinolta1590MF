@@ -284,8 +284,10 @@ involved.
 
 It is off-spec (eSCL defines one document per call) and the request stays open
 for the whole batch, roughly 10 s per sheet, so a three-sheet job is a 30 s
-response. PDF output only; a client that asks for `image/jpeg` still gets one
-document per page. Batches stop at 20 pages or 64 MB of image data.
+response. The answer is always a PDF, whatever format the client asked for —
+there is no multi-page JPEG, and a mono capture already comes back as a PDF
+even when the app requests JPEG. Batches stop at 20 pages or 64 MB of image
+data.
 
 ### 3.6 Install as a service
 
