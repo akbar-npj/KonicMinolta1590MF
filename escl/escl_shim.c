@@ -205,6 +205,48 @@ static void respond_text(int fd, int code, const char *reason, const char *msg) 
     respond(fd, code, reason, "text/plain; charset=utf-8", msg, strlen(msg), NULL);
 }
 
+/* Chunked responses: a batch PDF is written as it is scanned, so the client
+ * sees data instead of a minute of silence. */
+typedef struct {
+    int fd;
+} chunk_ctx;
+
+static int respond_chunked(int fd, const char *ctype) {
+    char head[384];
+    int n = snprintf(head, sizeof(head),
+                     "HTTP/1.1 200 OK\r\n"
+                     "Content-Type: %s\r\n"
+                     "Transfer-Encoding: chunked\r\n"
+                     "Cache-Control: no-cache\r\n"
+                     "Connection: close\r\n\r\n",
+                     ctype);
+
+    if (n < 0) {
+        return -1;
+    }
+    return send_all(fd, head, (size_t)n);
+}
+
+static int chunk_sink(void *ctx, const void *p, size_t n) {
+    chunk_ctx *c = ctx;
+    char hdr[32];
+    int hl = snprintf(hdr, sizeof(hdr), "%zx\r\n", n);
+
+    if (hl < 0) {
+        return -1;
+    }
+    if (send_all(c->fd, hdr, (size_t)hl) < 0 ||
+        send_all(c->fd, p, n) < 0 ||
+        send_all(c->fd, "\r\n", 2) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int chunk_end(int fd) {
+    return send_all(fd, "0\r\n\r\n", 5);
+}
+
 /* Read one request.  Returns 0 on success, -1 on failure. */
 static int read_request(int fd, http_req *r) {
     size_t have = 0;
@@ -657,33 +699,75 @@ static void status_xml(sbuf *s) {
 /* ---- scanning --------------------------------------------------------- */
 
 /* Batch mode: pull the whole feeder and answer with one multi-page PDF.
- * Every client seen so far keeps a single document per job (OpenAirScan and
- * ScanAble both discard the rest), so a single document is the only shape
- * that survives them.  Costs one long response: ~10 s per sheet. */
-static int job_batch(escl_job *j, sbuf *out, const char **ctype) {
-    km_page store[MAX_BATCH_PAGES];
-    const km_page *pages[MAX_BATCH_PAGES];
+ * Every client seen so far keeps a single document per job (OpenAirScan keeps
+ * the last, ScanAble starts a new job per sheet), so one document is the only
+ * shape that survives them.
+ *
+ * The PDF is streamed: each page is flushed as soon as it is scanned.  Without
+ * that the client sits in silence for ~10 s per sheet and gives up before the
+ * first byte arrives.  Returns 2 when it has written the response itself. */
+static int job_batch(escl_job *j, int fd) {
+    chunk_ctx c;
+    pdfw *w;
+    km_page pg;
     size_t total = 0;
     int n = 0;
+    int rc;
 
-    while (n < MAX_BATCH_PAGES && total < MAX_BATCH_BYTES) {
-        int rc;
+    c.fd = fd;
 
-        if (kmnet_begin(&j->net, &j->p, n + 1) < 0) {
-            fprintf(stderr, "escl: batch job %d: cannot start page %d\n",
-                    j->id, n + 1);
-            break;
+    if (kmnet_begin(&j->net, &j->p, 1) < 0) {
+        goto fail;
+    }
+    /* Read page one before committing to a response, so an empty feeder can
+     * still be an honest 404. */
+    rc = kmnet_read_page(&j->net, &j->p, &pg);
+    if (rc == 0) {
+        kmnet_close(&j->net);
+        j->net_open = 0;
+        j->finished = 1;
+        j->state = JOB_ABORTED;
+        return 0;
+    }
+    if (rc < 0) {
+        goto fail;
+    }
+
+    if (respond_chunked(fd, "application/pdf") < 0) {
+        km_page_free(&pg);
+        goto fail;
+    }
+    w = pdfw_open(chunk_sink, &c);
+    if (!w) {
+        km_page_free(&pg);
+        j->finished = 1;
+        j->state = JOB_ABORTED;
+        if (j->net_open) {
+            kmnet_close(&j->net);
+            j->net_open = 0;
         }
-        rc = kmnet_read_page(&j->net, &j->p, &store[n]);
-        if (rc <= 0) {
-            if (rc < 0) {
-                fprintf(stderr, "escl: batch job %d: read error after %d page(s)\n",
-                        j->id, n);
-            }
-            break;
+        return 2;
+    }
+
+    for (;;) {
+        total += pg.len;
+        if (pdfw_page(w, &pg) < 0) {
+            km_page_free(&pg);
+            break;                      /* client went away */
         }
-        total += store[n].len;
+        km_page_free(&pg);
         n++;
+
+        if (n >= MAX_BATCH_PAGES || total >= MAX_BATCH_BYTES) {
+            break;
+        }
+        if (kmnet_begin(&j->net, &j->p, n + 1) < 0) {
+            break;
+        }
+        rc = kmnet_read_page(&j->net, &j->p, &pg);
+        if (rc <= 0) {
+            break;
+        }
     }
 
     if (j->net_open) {
@@ -693,32 +777,29 @@ static int job_batch(escl_job *j, sbuf *out, const char **ctype) {
     j->finished = 1;
 
     if (n == 0) {
+        pdfw_abort(w);
         j->state = JOB_ABORTED;
-        return 0;
-    }
-
-    for (int i = 0; i < n; i++) {
-        pages[i] = &store[i];
-    }
-    if (pdf_from_pages(pages, n, out) < 0) {
-        for (int i = 0; i < n; i++) {
-            km_page_free(&store[i]);
-        }
-        j->state = JOB_ABORTED;
-        return -1;
-    }
-    for (int i = 0; i < n; i++) {
-        km_page_free(&store[i]);
+        return 2;
     }
 
     j->pages = n;
     j->state = JOB_COMPLETED;
-    *ctype = "application/pdf";
-    if (cfg_verbose) {
-        fprintf(stderr, "escl: batch job %d: %d page(s), %zu bytes\n",
-                j->id, n, out->len);
+    if (pdfw_close(w) < 0 || chunk_end(fd) < 0) {
+        return 2;                       /* nothing more can be sent */
     }
-    return 1;
+    if (cfg_verbose) {
+        fprintf(stderr, "escl: batch job %d: %d page(s) streamed\n", j->id, n);
+    }
+    return 2;
+
+fail:
+    if (j->net_open) {
+        kmnet_close(&j->net);
+        j->net_open = 0;
+    }
+    j->finished = 1;
+    j->state = JOB_ABORTED;
+    return -1;
 }
 
 
@@ -726,7 +807,7 @@ static int job_batch(escl_job *j, sbuf *out, const char **ctype) {
  *   1  *out holds a document, *ctype its media type
  *   0  no more documents (job finished)
  *  -1  failure (job aborted) */
-static int job_next(escl_job *j, sbuf *out, const char **ctype) {
+static int job_next(escl_job *j, sbuf *out, const char **ctype, int fd) {
     km_page pg;
     int rc;
 
@@ -758,7 +839,7 @@ static int job_next(escl_job *j, sbuf *out, const char **ctype) {
      * than the existing mono path, which already answers a JPEG request with
      * a PDF because the scanner only emits JPEG in colour mode. */
     if (cfg_batch && j->p.source == KM_SOURCE_ADF && j->pages == 0) {
-        return job_batch(j, out, ctype);
+        return job_batch(j, fd);
     }
 
     if (kmnet_begin(&j->net, &j->p, j->pages + 1) < 0) {
@@ -1028,8 +1109,11 @@ static void handle_conn(int fd) {
         int r;
         const char *ctype = "application/pdf";
 
-        r = job_next(j, &doc, &ctype);
+        r = job_next(j, &doc, &ctype, fd);
         j->last_use = time(NULL);
+        if (r == 2) {
+            return;                     /* batch mode answered for itself */
+        }
         if (cfg_verbose) {
             fprintf(stderr, "escl: NextDocument job %d -> %s (%zu bytes, "
                             "%d page(s) so far)\n", j->id,

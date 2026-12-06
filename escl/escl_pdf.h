@@ -26,6 +26,18 @@ int sb_printf(sbuf *s, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 void sb_free(sbuf *s);
 
+/* Incremental writer: pages are handed to the sink as they are added, so a
+ * long batch can be streamed rather than built up first.  The sink returns 0
+ * on success. */
+typedef int (*pdf_sink)(void *ctx, const void *p, size_t n);
+
+typedef struct pdfw pdfw;
+
+pdfw *pdfw_open(pdf_sink sink, void *ctx);
+int pdfw_page(pdfw *w, const km_page *pg);
+int pdfw_close(pdfw *w);
+void pdfw_abort(pdfw *w);
+
 /* Render pages as one PDF, in order.  Returns 0 on success. */
 int pdf_from_pages(const km_page *const *pages, int n, sbuf *out);
 

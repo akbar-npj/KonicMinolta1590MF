@@ -282,10 +282,12 @@ completion on the first `NextDocument` and answered with a single multi-page
 PDF, then 404. One document, one file, every page — no client-side merging
 involved.
 
-It is off-spec (eSCL defines one document per call) and the request stays open
-for the whole batch, roughly 10 s per sheet, so a three-sheet job is a 30 s
-response. The answer is always a PDF, whatever format the client asked for —
-there is no multi-page JPEG, and a mono capture already comes back as a PDF
+It is off-spec (eSCL defines one document per call) and the answer is streamed:
+the response begins once the first sheet is scanned (~10 s) and each further
+page is flushed as it arrives, so the client never waits more than about one
+sheet between bytes. Building the whole PDF first made clients time out and
+save nothing. The answer is always a PDF, whatever format the client asked for
+— there is no multi-page JPEG, and a mono capture already comes back as a PDF
 even when the app requests JPEG. Batches stop at 20 pages or 64 MB of image
 data.
 
