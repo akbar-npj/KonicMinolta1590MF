@@ -38,6 +38,9 @@ int pdfw_page(pdfw *w, const km_page *pg);
 int pdfw_close(pdfw *w);
 void pdfw_abort(pdfw *w);
 
+/* Bytes handed to the sink so far. */
+long pdfw_bytes(const pdfw *w);
+
 /* Render pages as one PDF, in order.  Returns 0 on success. */
 int pdf_from_pages(const km_page *const *pages, int n, sbuf *out);
 

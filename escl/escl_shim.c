@@ -64,6 +64,8 @@ static char cfg_uuid[40];
 #define MAX_BATCH_BYTES  (64u << 20)
 
 static int g_mdns_fd = -1;         /* -1 = not advertising */
+static int g_listen_fd = -1;       /* accepted on while a batch streams */
+static int g_scanning;             /* a batch holds the scanner right now */
 
 /* ---- jobs ------------------------------------------------------------- */
 
@@ -205,18 +207,15 @@ static void respond_text(int fd, int code, const char *reason, const char *msg) 
     respond(fd, code, reason, "text/plain; charset=utf-8", msg, strlen(msg), NULL);
 }
 
-/* Chunked responses: a batch PDF is written as it is scanned, so the client
- * sees data instead of a minute of silence. */
-typedef struct {
-    int fd;
-} chunk_ctx;
-
-static int respond_chunked(int fd, const char *ctype) {
+/* Streamed responses: a batch PDF is written as it is scanned, so the client
+ * sees data instead of a minute of silence.  Delimited by closing the
+ * connection, which is what HTTP/1.0 did and every client accepts; chunked
+ * framing is the other option but it is one more thing to get wrong. */
+static int respond_stream(int fd, const char *ctype) {
     char head[384];
     int n = snprintf(head, sizeof(head),
                      "HTTP/1.1 200 OK\r\n"
                      "Content-Type: %s\r\n"
-                     "Transfer-Encoding: chunked\r\n"
                      "Cache-Control: no-cache\r\n"
                      "Connection: close\r\n\r\n",
                      ctype);
@@ -227,24 +226,10 @@ static int respond_chunked(int fd, const char *ctype) {
     return send_all(fd, head, (size_t)n);
 }
 
-static int chunk_sink(void *ctx, const void *p, size_t n) {
-    chunk_ctx *c = ctx;
-    char hdr[32];
-    int hl = snprintf(hdr, sizeof(hdr), "%zx\r\n", n);
+static int fd_sink(void *ctx, const void *p, size_t n) {
+    int fd = *(int *)ctx;
 
-    if (hl < 0) {
-        return -1;
-    }
-    if (send_all(c->fd, hdr, (size_t)hl) < 0 ||
-        send_all(c->fd, p, n) < 0 ||
-        send_all(c->fd, "\r\n", 2) < 0) {
-        return -1;
-    }
-    return 0;
-}
-
-static int chunk_end(int fd) {
-    return send_all(fd, "0\r\n\r\n", 5);
+    return send_all(fd, p, n);
 }
 
 /* Read one request.  Returns 0 on success, -1 on failure. */
@@ -698,6 +683,41 @@ static void status_xml(sbuf *s) {
 
 /* ---- scanning --------------------------------------------------------- */
 
+static void handle_conn(int fd);
+
+/* A batch keeps the accept loop busy for tens of seconds.  Clients poll
+ * ScannerStatus (and sometimes re-fetch capabilities) while they wait; if
+ * those hang, they conclude the scanner died and drop the response we are
+ * still streaming.  So between pages, answer whatever is waiting. */
+static void pump_pending(void) {
+    for (int i = 0; i < 4 && g_listen_fd >= 0; i++) {
+        fd_set rfds;
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 0 };
+        int cfd;
+
+        FD_ZERO(&rfds);
+        FD_SET(g_listen_fd, &rfds);
+        if (select(g_listen_fd + 1, &rfds, NULL, NULL, &tv) <= 0) {
+            return;
+        }
+        cfd = accept(g_listen_fd, NULL, NULL);
+        if (cfd < 0) {
+            return;
+        }
+
+        struct timeval rt = { .tv_sec = 2, .tv_usec = 0 };
+        struct timeval st = { .tv_sec = 5, .tv_usec = 0 };
+        int nd = 1;
+
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rt, sizeof(rt));
+        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &st, sizeof(st));
+        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
+
+        handle_conn(cfd);
+        close(cfd);
+    }
+}
+
 /* Batch mode: pull the whole feeder and answer with one multi-page PDF.
  * Every client seen so far keeps a single document per job (OpenAirScan keeps
  * the last, ScanAble starts a new job per sheet), so one document is the only
@@ -706,15 +726,13 @@ static void status_xml(sbuf *s) {
  * The PDF is streamed: each page is flushed as soon as it is scanned.  Without
  * that the client sits in silence for ~10 s per sheet and gives up before the
  * first byte arrives.  Returns 2 when it has written the response itself. */
-static int job_batch(escl_job *j, int fd) {
-    chunk_ctx c;
+static int job_batch_inner(escl_job *j, int fd) {
     pdfw *w;
     km_page pg;
     size_t total = 0;
+    long sent;
     int n = 0;
     int rc;
-
-    c.fd = fd;
 
     if (kmnet_begin(&j->net, &j->p, 1) < 0) {
         goto fail;
@@ -733,11 +751,11 @@ static int job_batch(escl_job *j, int fd) {
         goto fail;
     }
 
-    if (respond_chunked(fd, "application/pdf") < 0) {
+    if (respond_stream(fd, "application/pdf") < 0) {
         km_page_free(&pg);
         goto fail;
     }
-    w = pdfw_open(chunk_sink, &c);
+    w = pdfw_open(fd_sink, &fd);
     if (!w) {
         km_page_free(&pg);
         j->finished = 1;
@@ -757,6 +775,8 @@ static int job_batch(escl_job *j, int fd) {
         }
         km_page_free(&pg);
         n++;
+
+        pump_pending();
 
         if (n >= MAX_BATCH_PAGES || total >= MAX_BATCH_BYTES) {
             break;
@@ -784,11 +804,18 @@ static int job_batch(escl_job *j, int fd) {
 
     j->pages = n;
     j->state = JOB_COMPLETED;
-    if (pdfw_close(w) < 0 || chunk_end(fd) < 0) {
-        return 2;                       /* nothing more can be sent */
+    sent = pdfw_bytes(w);
+    if (pdfw_close(w) < 0) {
+        if (cfg_verbose) {
+            fprintf(stderr,
+                    "escl: batch job %d: %d page(s), %ld bytes, client went "
+                    "away (errno %d)\n", j->id, n, sent, errno);
+        }
+        return 2;
     }
     if (cfg_verbose) {
-        fprintf(stderr, "escl: batch job %d: %d page(s) streamed\n", j->id, n);
+        fprintf(stderr, "escl: batch job %d: %d page(s), %ld bytes sent\n",
+                j->id, n, sent);
     }
     return 2;
 
@@ -800,6 +827,15 @@ fail:
     j->finished = 1;
     j->state = JOB_ABORTED;
     return -1;
+}
+
+static int job_batch(escl_job *j, int fd) {
+    int rc;
+
+    g_scanning = 1;
+    rc = job_batch_inner(j, fd);
+    g_scanning = 0;
+    return rc;
 }
 
 
@@ -1038,6 +1074,23 @@ static void handle_conn(int fd) {
             }
             fputc('\n', stderr);
         }
+    }
+
+    /* The device holds one control session, and a batch is mid-stream.  A
+     * second scan would either block or corrupt the response already going
+     * out, so refuse it quickly and let the client retry. */
+    if (g_scanning &&
+        ((strcmp(req.method, "POST") == 0 &&
+          strcmp(req.path, "/eSCL/ScanJobs") == 0) ||
+         strstr(req.path, "/NextDocument") != NULL ||
+         strcmp(req.method, "DELETE") == 0)) {
+        if (cfg_verbose) {
+            fprintf(stderr, "escl: busy, refused %s %s during a scan\n",
+                    req.method, req.path);
+        }
+        respond(fd, 503, "Service Unavailable", "text/plain", "busy\n", 5,
+                "Retry-After: 5\r\n");
+        return;
     }
 
     if (strcmp(req.method, "GET") == 0 &&
@@ -1416,6 +1469,7 @@ int main(int argc, char **argv) {
         close(listen_fd);
         return 1;
     }
+    g_listen_fd = listen_fd;
 
     g_mdns_fd = mdns_start(cfg_instance, cfg_hostname, (uint16_t)cfg_listen_port,
                            cfg_addr, cfg_uuid);

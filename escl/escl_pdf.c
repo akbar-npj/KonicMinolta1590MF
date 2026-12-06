@@ -337,6 +337,10 @@ void pdfw_abort(pdfw *w) {
     free(w);
 }
 
+long pdfw_bytes(const pdfw *w) {
+    return w ? w->pos + (long)w->buf.len : 0;
+}
+
 /* ------------------------------------------------------------------ */
 
 typedef struct {
