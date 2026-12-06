@@ -26,6 +26,9 @@ void mdns_poll(int fd);
 /* Send an unsolicited announcement (call at startup and periodically). */
 void mdns_announce(int fd);
 
+/* Withdraw the service (records with TTL 0).  Call before stopping. */
+void mdns_bye(int fd);
+
 void mdns_stop(int fd);
 
 #endif /* ESCL_MDNS_H */

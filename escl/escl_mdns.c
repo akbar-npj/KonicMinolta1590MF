@@ -44,6 +44,7 @@ static char g_enum[64];        /* "_services._dns-sd._udp.local" */
 static char g_uuid[40];
 static uint16_t g_port;
 static uint32_t g_addr;
+static int g_goodbye;          /* emit records with TTL 0 */
 
 /* ---- wire helpers ----------------------------------------------------- */
 
@@ -91,6 +92,12 @@ static size_t rr_head(uint8_t *p, size_t cap, size_t off, const char *owner,
                       size_t *lenoff) {
     if (off + 300 > cap) {
         return 0;
+    }
+    /* A goodbye is the same record with TTL 0 and no cache-flush bit, so
+     * clients drop it instead of caching it for another 75 minutes. */
+    if (g_goodbye) {
+        ttl = 0;
+        cls &= 0x7fff;
     }
     off += dn_name(p + off, owner);
     off += put16(p + off, type);
@@ -451,6 +458,14 @@ void mdns_poll(int fd) {
 
 void mdns_announce(int fd) {
     send_packet(fd, SET_PTR | SET_SRV | SET_TXT | SET_A, 0, NULL);
+}
+
+/* Withdraw the service: same records, TTL 0.  Sent on shutdown so a stopped
+ * shim does not linger in client caches. */
+void mdns_bye(int fd) {
+    g_goodbye = 1;
+    send_packet(fd, SET_PTR | SET_SRV | SET_TXT | SET_A, 0, NULL);
+    g_goodbye = 0;
 }
 
 /* ---- setup ------------------------------------------------------------ */

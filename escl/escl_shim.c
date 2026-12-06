@@ -53,7 +53,10 @@ static int cfg_verbose;
 static int cfg_jpeg_color;
 static int cfg_force_source = -1;  /* -1 honour request, 0 platen, 1 adf */
 static int cfg_force_mode = -1;    /* -1 honour request, else km_mode */
+static int cfg_addr_pinned;        /* -a was given; do not follow the route */
 static char cfg_uuid[40];
+
+static int g_mdns_fd = -1;         /* -1 = not advertising */
 
 /* ---- jobs ------------------------------------------------------------- */
 
@@ -774,8 +777,12 @@ static void control_page(int fd) {
             "<a class='b%s' href='/set?mode=gray'>Grayscale</a>"
             "<a class='b%s' href='/set?mode=colour'>Colour</a>"
             "<a class='b%s' href='/set?mode=auto'>Follow the app</a>"
+            "<h3>Discovery</h3>"
+            "<a class='b' href='/announce'>Re-announce on the network</a>"
             "<p><small>Changes apply to the next job. Black and white or "
-            "grayscale come back as PDF, so pick PDF in the scan app.</small>"
+            "grayscale come back as PDF, so pick PDF in the scan app. If the "
+            "scanner vanishes from an app, tap re-announce and reopen the "
+            "app.</small>"
             "</p></body></html>",
             src, mode, on_src_platen, on_src_adf, on_src,
             on_la, on_gray, on_col, on_mode) < 0) {
@@ -902,6 +909,17 @@ static void handle_conn(int fd) {
             j->finished = 1;
         }
         respond(fd, 200, "OK", "text/plain", "", 0, NULL);
+        return;
+    }
+
+    if (strcmp(req.method, "GET") == 0 && strcmp(req.path, "/announce") == 0) {
+        if (g_mdns_fd >= 0) {
+            mdns_announce(g_mdns_fd);
+            if (cfg_verbose) {
+                fprintf(stderr, "escl: re-announced on mDNS\n");
+            }
+        }
+        respond(fd, 303, "See Other", "text/plain", "", 0, "Location: /\r\n");
         return;
     }
 
@@ -1046,15 +1064,23 @@ static void usage(const char *argv0) {
             SHIM_VERSION, argv0);
 }
 
+static volatile sig_atomic_t g_stop;
+
+static void on_stop(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
 int main(int argc, char **argv) {
     int listen_fd;
-    int mdns_fd;
     int one = 1;
     int opt;
     struct sockaddr_in sa;
     time_t last_ann = 0;
 
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, on_stop);
+    signal(SIGINT, on_stop);
 
     while ((opt = getopt(argc, argv, "H:P:p:a:n:h:vjs:m:")) != -1) {
         switch (opt) {
@@ -1101,6 +1127,7 @@ int main(int argc, char **argv) {
             struct in_addr in;
             if (inet_pton(AF_INET, optarg, &in) == 1) {
                 cfg_addr = ntohl(in.s_addr);
+                cfg_addr_pinned = 1;
             } else {
                 fprintf(stderr, "escl: bad -a address '%s'\n", optarg);
                 return 2;
@@ -1149,9 +1176,9 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    mdns_fd = mdns_start(cfg_instance, cfg_hostname, (uint16_t)cfg_listen_port,
-                         cfg_addr, cfg_uuid);
-    if (mdns_fd < 0) {
+    g_mdns_fd = mdns_start(cfg_instance, cfg_hostname, (uint16_t)cfg_listen_port,
+                           cfg_addr, cfg_uuid);
+    if (g_mdns_fd < 0) {
         fprintf(stderr, "escl: mDNS unavailable (port 5353 in use?); "
                         "serving HTTP only\n");
     }
@@ -1173,22 +1200,22 @@ int main(int argc, char **argv) {
                 cfg_force_mode == KM_MODE_GRAY ? "gray" : "lineart");
     }
 
-    if (mdns_fd >= 0) {
-        mdns_announce(mdns_fd);
+    if (g_mdns_fd >= 0) {
+        mdns_announce(g_mdns_fd);
         last_ann = time(NULL);
     }
 
-    for (;;) {
+    while (!g_stop) {
         fd_set rfds;
         struct timeval tv;
         int maxfd = listen_fd;
 
         FD_ZERO(&rfds);
         FD_SET(listen_fd, &rfds);
-        if (mdns_fd >= 0) {
-            FD_SET(mdns_fd, &rfds);
-            if (mdns_fd > maxfd) {
-                maxfd = mdns_fd;
+        if (g_mdns_fd >= 0) {
+            FD_SET(g_mdns_fd, &rfds);
+            if (g_mdns_fd > maxfd) {
+                maxfd = g_mdns_fd;
             }
         }
 
@@ -1204,8 +1231,8 @@ int main(int argc, char **argv) {
             break;
         }
 
-        if (mdns_fd >= 0 && FD_ISSET(mdns_fd, &rfds)) {
-            mdns_poll(mdns_fd);
+        if (g_mdns_fd >= 0 && FD_ISSET(g_mdns_fd, &rfds)) {
+            mdns_poll(g_mdns_fd);
         }
 
         if (FD_ISSET(listen_fd, &rfds)) {
@@ -1224,14 +1251,38 @@ int main(int argc, char **argv) {
             }
         }
 
-        if (mdns_fd >= 0 && time(NULL) - last_ann >= ANN_INTERVAL) {
-            mdns_announce(mdns_fd);
+        if (time(NULL) - last_ann >= ANN_INTERVAL) {
+            /* The Wi-Fi dongle on this setup drops and comes back on a
+             * different address.  Follow the route to the printer instead of
+             * publishing an A record nobody can reach. */
+            if (!cfg_addr_pinned) {
+                uint32_t now = local_ipv4_via(cfg_scanner_host);
+
+                if (now && now != cfg_addr) {
+                    fprintf(stderr,
+                            "escl: advertised address changed to %u.%u.%u.%u\n",
+                            (now >> 24) & 0xFF, (now >> 16) & 0xFF,
+                            (now >> 8) & 0xFF, now & 0xFF);
+                    cfg_addr = now;
+                    if (g_mdns_fd >= 0) {
+                        mdns_bye(g_mdns_fd);
+                        mdns_stop(g_mdns_fd);
+                        g_mdns_fd = mdns_start(cfg_instance, cfg_hostname,
+                                               (uint16_t)cfg_listen_port,
+                                               cfg_addr, cfg_uuid);
+                    }
+                }
+            }
+            if (g_mdns_fd >= 0) {
+                mdns_announce(g_mdns_fd);
+            }
             last_ann = time(NULL);
         }
     }
 
-    if (mdns_fd >= 0) {
-        mdns_stop(mdns_fd);
+    if (g_mdns_fd >= 0) {
+        mdns_bye(g_mdns_fd);
+        mdns_stop(g_mdns_fd);
     }
     close(listen_fd);
     return 0;

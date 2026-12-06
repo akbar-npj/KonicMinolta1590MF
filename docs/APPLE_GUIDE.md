@@ -243,7 +243,15 @@ If an app must be overridden, the shim can ignore the request:
 
 Both overrides can also be changed while the shim runs: open
 **http://192.168.1.3:8080/** in any browser and tap the source or mode you want.
-The change applies to the next job — no restart, no second instance.
+The change applies to the next job — no restart, no second instance. The same
+page has **Re-announce on the network** for when an app loses the scanner to a
+stale cache.
+
+The shim already keeps the advertisement fresh by itself: it re-announces every
+60 seconds, withdraws the service with TTL 0 (a DNS-SD goodbye) on SIGTERM or
+Ctrl-C so a stopped shim does not linger in client caches, and re-publishes if
+the route to the printer moves to a different address (a Wi-Fi dongle that
+drops and comes back).
 
 With `-v` the log shows both what the client asked for and what was used:
 
@@ -299,6 +307,18 @@ The shim is up but `8080/tcp` is closed in the firewall. This is the default on
 a Fedora host that only ran `android-gateway.sh`, which opens 631 and 5353 but
 not the eSCL port. See §3.1. Loading the control page is the quickest
 end-to-end test: if it renders, discovery and the port are both fine.
+
+**The scanner vanished from an app that listed it before.**
+Usually a stale DNS-SD cache. Tap **Re-announce on the network** on the control
+page and reopen the app; if that fails, force-quit the app. Check the phone is on
+the printer's network first — open `http://192.168.1.3:8080/` in Safari, which is
+also the quickest end-to-end test.
+
+**ADF scan saves only the first page.**
+The shim does return every page — a three-sheet job answered 200, 200, 200,
+404. Some clients, OpenAirScan among them, fetch `NextDocument` only once.
+ScanAble loops until the feeder is empty, so use it for ADF: force the source
+with `-s adf` (or the control page) and keep the output format on PDF.
 
 **"Scanner is busy" / jobs hang.**
 Only one eSCL job can drive the scanner at a time. A previous job may still
