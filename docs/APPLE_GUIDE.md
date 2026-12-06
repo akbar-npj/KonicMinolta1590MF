@@ -291,6 +291,14 @@ save nothing. The answer is always a PDF, whatever format the client asked for
 even when the app requests JPEG. Batches stop at 20 pages or 64 MB of image
 data.
 
+The server is single-threaded, so it must keep answering while it streams. iOS
+clients poll `ScannerStatus` during a scan; with every socket blocked behind a
+40 s batch, ScanAble got no reply, decided the scanner had gone, dropped the
+response and opened a fresh job. The shim now serves waiting connections
+between pages and answers a second scan with `503` + `Retry-After: 5` instead
+of queueing it. Verified end to end: three sheets in the feeder, one tap in
+ScanAble, one 3-page PDF.
+
 ### 3.6 Install as a service
 
 ```bash
@@ -312,6 +320,7 @@ Edit `ExecStart=` in the unit to match your printer address before enabling.
 | Flatbed, lineart, 300 dpi | 1 page, 1.07 MB PDF, A4, correct polarity |
 | Flatbed, color, 300 dpi, JPEG | 2480×3507 baseline JPEG, 1.3 MB, colours correct |
 | ADF, grayscale, 300 dpi | 2 pages returned, then clean `404` |
+| ADF, 3 sheets, `-b`, ScanAble on iOS 26 | one 3-page PDF, 3.18 MB, one job |
 | Flatbed, lineart, 600 dpi | 4.26 MB PDF, correct geometry |
 | Second `NextDocument` on a finished job | `404` |
 | `DELETE /eSCL/ScanJobs/N` | 200, job cancelled |
@@ -344,6 +353,15 @@ The shim returns every page — a three-sheet job answered 200, 200, 200, 404 �
 but neither client merges them: OpenAirScan keeps only the last document,
 ScanAble fetches one and starts a new job per sheet. Run the shim with **`-b`**;
 the whole batch then arrives as one multi-page PDF. See §3.5.
+
+**With `-b` the app sits on "scanning" and saves nothing.**
+The client gave up before the batch finished; the log says which:
+`batch job N: 3 page(s), … bytes sent` means it was delivered, while
+`… client went away (errno 32)` means it hung up mid-stream, and the byte count
+shows how far it got. A client that polls `ScannerStatus` must get an answer
+while the batch runs, otherwise it assumes the scanner died — that is why the
+shim serves other connections between pages. If the log shows
+`busy, refused POST /eSCL/ScanJobs`, the app had already given up and retried.
 
 **"Scanner is busy" / jobs hang.**
 Only one eSCL job can drive the scanner at a time. A previous job may still
