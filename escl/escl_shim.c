@@ -594,16 +594,21 @@ static void capabilities_xml(sbuf *s) {
               "xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">\n"
               "  <pwg:Version>2.63</pwg:Version>\n"
               "  <pwg:MakeAndModel>KONICA MINOLTA pagepro 1590MF</pwg:MakeAndModel>\n"
-              "  <scan:SerialNumber>KM1590MF</scan:SerialNumber>\n"
+              "  <pwg:SerialNumber>KM1590MF</pwg:SerialNumber>\n"
               "  <scan:UUID>%s</scan:UUID>\n"
-              "  <scan:AdminURI>http://%s:%d/</scan:AdminURI>\n",
-              cfg_uuid, cfg_hostname, cfg_listen_port);
+              "  <scan:AdminURI>http://%u.%u.%u.%u:%d/</scan:AdminURI>\n",
+              cfg_uuid,
+              (cfg_addr >> 24) & 0xFF, (cfg_addr >> 16) & 0xFF,
+              (cfg_addr >> 8) & 0xFF, cfg_addr & 0xFF, cfg_listen_port);
 
     for (int pass = 0; pass < 2; pass++) {
+        /* The element is "Adf", not "ADF": HP, Kyocera and Xerox devices all
+         * spell it this way, and a client looking for the exact name does not
+         * see the feeder at all if it is wrong. */
         const char *open = pass == 0
             ? "  <scan:Platen>\n    <scan:PlatenInputCaps>\n"
-            : "  <scan:ADF>\n    <scan:AdfSimplexInputCaps>\n";
-        /* Real devices carry FeederCapacity and AdfOptions inside <ADF>, after
+            : "  <scan:Adf>\n    <scan:AdfSimplexInputCaps>\n";
+        /* Real devices carry FeederCapacity and AdfOptions inside <Adf>, after
          * the input caps.  Some clients decide whether the feeder exists at
          * all from these; without them the ADF is advertised but never
          * offered as a source. */
@@ -614,17 +619,14 @@ static void capabilities_xml(sbuf *s) {
               "    <scan:AdfOptions>\n"
               "      <scan:AdfOption>DetectPaperLoaded</scan:AdfOption>\n"
               "    </scan:AdfOptions>\n"
-              "  </scan:ADF>\n";
+              "  </scan:Adf>\n";
 
         sb_printf(s, "%s", open);
-        /* The schema fixes this order: MinWidth, MinHeight, MaxWidth,
-         * MaxHeight.  A validating client drops an input source whose caps
-         * are out of sequence, which is one way an ADF disappears from the
-         * app's source list. */
+        /* Width before height, in the order every real device emits them. */
         sb_printf(s,
                   "      <scan:MinWidth>16</scan:MinWidth>\n"
-                  "      <scan:MinHeight>16</scan:MinHeight>\n"
                   "      <scan:MaxWidth>2480</scan:MaxWidth>\n"
+                  "      <scan:MinHeight>16</scan:MinHeight>\n"
                   "      <scan:MaxHeight>3507</scan:MaxHeight>\n"
                   "      <scan:MaxScanRegions>1</scan:MaxScanRegions>\n"
                   "      <scan:SettingProfiles>\n"
@@ -658,6 +660,14 @@ static void capabilities_xml(sbuf *s) {
                   "          </scan:ColorSpaces>\n"
                   "        </scan:SettingProfile>\n"
                   "      </scan:SettingProfiles>\n"
+                  /* Every real device lists the mandatory intents here, and
+                   * clients may refuse capabilities that omit them. */
+                  "      <scan:SupportedIntents>\n"
+                  "        <scan:SupportedIntent>Document</scan:SupportedIntent>\n"
+                  "        <scan:SupportedIntent>TextAndGraphic</scan:SupportedIntent>\n"
+                  "        <scan:SupportedIntent>Photo</scan:SupportedIntent>\n"
+                  "        <scan:SupportedIntent>Preview</scan:SupportedIntent>\n"
+                  "      </scan:SupportedIntents>\n"
                   "      <scan:MaxOpticalXResolution>600</scan:MaxOpticalXResolution>\n"
                   "      <scan:MaxOpticalYResolution>600</scan:MaxOpticalYResolution>\n"
                   "%s", close);

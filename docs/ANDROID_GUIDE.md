@@ -331,20 +331,26 @@ a custom app; the eSCL route above needs none.
 ### 5.3 What the shim must advertise
 
 Strict clients (Mopria, unlike the iOS apps) validate `ScannerCapabilities`
-against the eSCL schema: the root element holds `Platen` and `ADF` directly, and
-the feeder element is spelled `scan:ADF`. A document that nests a second
-`ScannerCapabilities` or writes `scan:Adf` is rejected, and the scanner silently
-never appears in the app.
+against the eSCL schema: the root element holds `Platen` and `Adf` directly, and
+the feeder element is spelled **`scan:Adf`** — capital A, lowercase `df`. That
+casing is easy to get wrong and is fatal: HP, Kyocera and Xerox all emit
+`scan:Adf`, and a client looking for that exact name does not see the feeder at
+all if the document says `scan:ADF`. A document that nests a second
+`ScannerCapabilities` is likewise rejected, and the scanner silently never
+appears in the app.
 
 Mopria Scan decides whether to show its **input-source dropdown** from what the
 device advertises, so the ADF has to look like a real one:
 
-* The input caps follow the schema order `MinWidth`, `MinHeight`, `MaxWidth`,
-  `MaxHeight` (not width before height). A validating client drops an input
-  source whose caps are out of sequence.
-* `<scan:ADF>` carries `<scan:FeederCapacity>` and
+* The input caps follow the order every real device uses: `MinWidth`,
+  `MaxWidth`, `MinHeight`, `MaxHeight` (width pair, then height pair).
+* Each input caps carries `<scan:SupportedIntents>` with the four mandatory
+  intents (`Document`, `TextAndGraphic`, `Photo`, `Preview`) after
+  `SettingProfiles`.
+* `<scan:Adf>` carries `<scan:FeederCapacity>` and
   `<scan:AdfOptions><scan:AdfOption>DetectPaperLoaded</scan:AdfOption>` after
   the input caps, as real devices do.
+* `SerialNumber` is `pwg:SerialNumber`, not `scan:SerialNumber`.
 * `ScannerStatus` reports a *known* `scan:AdfState`: `ScannerAdfLoaded` when
   idle, `ScannerAdfProcessing` during a feeder job, `ScannerAdfEmpty` after a
   feeder job found no paper. `ScannerAdfUnknown` makes the app treat the
