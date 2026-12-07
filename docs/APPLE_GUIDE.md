@@ -83,7 +83,9 @@ avahi-browse -rt _uscan._tcp     # empty before the shim is running
   untouched).
 
 It links **libc only** — no libusb, no libjpeg, no SANE, no Avahi — so the same
-binary runs on a desktop and on a router.
+binary runs on a desktop and on a router. If zlib is present at build time the
+shim uses it for grayscale PDF compression; `make ZLIB=0` forces a libc-only
+binary.
 
 ### 3.1 Build and run
 
@@ -216,13 +218,13 @@ Two caveats for third-party eSCL clients:
   the behaviour above is unchanged.
 
 - **Grayscale PDFs are the largest.** Colour arrives as JPEG and 1-bit mono is
-  one bit per pixel, but 8-bit gray arrives as raw rows. The PDF writer applies
-  `RunLengthDecode` when it actually shrinks the page — a text page falls to a
-  few percent of its raw size, a noisy photo by about 2% — and stores the rows
-  raw when it does not, so a page never grows. Measured on this device: 8.52 MB
-  raw → 8.35 MB for a photographic page at 300 dpi, and 20 KB → 321 B for a
-  synthetic text page. If size matters more than tone, scan **Black and white**
-  instead: the same A4 page is ~1 MB.
+  one bit per pixel, but 8-bit gray arrives as raw rows. The PDF writer
+  compresses them with `/FlateDecode` when built with zlib, and with
+  `/RunLengthDecode` otherwise, keeping the encoded stream only when it is
+  smaller so a page never grows. Measured at 300 dpi on a photographic page:
+  8.52 MB raw → **5.04 MB** with Flate (59%), or 8.35 MB with RLE; a synthetic
+  text page falls to 0.3% (Flate) / 1.6% (RLE). If size matters more than tone,
+  scan **Black and white** instead: the same A4 page is ~1 MB.
 
 ### 3.5 When the app won't let you choose
 
@@ -336,7 +338,7 @@ Edit `ExecStart=` in the unit to match your printer address before enabling.
 | Flatbed, lineart, 300 dpi | 1 page, 1.07 MB PDF, A4, correct polarity |
 | Flatbed, color, 300 dpi, JPEG | 2480×3507 baseline JPEG, 1.3 MB, colours correct |
 | ADF, grayscale, 300 dpi | 2 pages returned, then clean `404` |
-| Flatbed, grayscale, 300 dpi | 8.35 MB PDF, `RunLengthDecode`, 33 s; renders correctly |
+| Flatbed, grayscale, 300 dpi | 5.04 MB PDF, `FlateDecode` (59% of raw), 32 s; renders correctly |
 | ADF, 3 sheets, `-b`, ScanAble on iOS 26 | one 3-page PDF, 3.18 MB, one job |
 | ADF, 3 sheets, `-b`, OpenAirScan 3 on iOS 26 | one 3-page PDF, 3.18 MB, then `404` |
 | AirPrint from iOS 26 (Share → Print) | prints; confirmed on the phone |

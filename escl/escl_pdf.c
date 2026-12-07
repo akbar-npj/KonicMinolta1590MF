@@ -19,6 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESCL_HAVE_ZLIB
+#include <zlib.h>
+#endif
+
 int sb_put(sbuf *s, const void *p, size_t n) {
     if (s->len + n > s->cap) {
         size_t cap = s->cap ? s->cap : 65536;
@@ -179,7 +183,30 @@ pdfw *pdfw_open(pdf_sink sink, void *ctx) {
     return w;
 }
 
-/* PDF RunLengthDecode, used for 8-bit grayscale rows.
+/* Compression for 8-bit grayscale rows.
+ *
+ * Colour arrives as JPEG and 1-bit mono is one bit per pixel, so gray is the
+ * only shape that reaches the PDF as raw bytes -- 8 MB for an A4 page.  With
+ * zlib we emit a zlib stream and /FlateDecode; without it, RunLengthDecode,
+ * which is nearly as good on text pages and needs no dependency. */
+#ifdef ESCL_HAVE_ZLIB
+static int flate_put(sbuf *s, const uint8_t *in, size_t n) {
+    uLongf cap = compressBound((uLong)n);
+    uint8_t *tmp = malloc(cap ? (size_t)cap : 1);
+    int rc;
+
+    if (!tmp) {
+        return -1;
+    }
+    rc = compress2(tmp, &cap, in, (uLong)n, Z_DEFAULT_COMPRESSION);
+    if (rc == Z_OK && sb_put(s, tmp, (size_t)cap) < 0) {
+        rc = Z_MEM_ERROR;
+    }
+    free(tmp);
+    return rc == Z_OK ? 0 : -1;
+}
+#else
+/* PDF RunLengthDecode.
  *
  * A header byte 0..127 introduces that many + 1 literal bytes; 129..255
  * repeats the next byte 257 - header times; 128 ends the data.  Scanned
@@ -231,6 +258,7 @@ static int rle_put(sbuf *s, const uint8_t *in, size_t n) {
         return sb_put(s, &eod, 1);
     }
 }
+#endif
 
 int pdfw_page(pdfw *w, const km_page *pg) {
     double wpt, hpt;
@@ -238,10 +266,10 @@ int pdfw_page(pdfw *w, const km_page *pg) {
     int bpc;
     int i;
     long page_obj, content_obj, image_obj;
-    sbuf rle = { 0 };
+    sbuf comp = { 0 };
     const void *img;
     size_t img_len;
-    int use_rle;
+    const char *filter = NULL;
 
     if (!w || w->failed || !pg || !pg->data || pg->len == 0 ||
         pg->width == 0 || pg->height == 0 || pg->dpi == 0) {
@@ -295,22 +323,31 @@ int pdfw_page(pdfw *w, const km_page *pg) {
         }
     }
 
-    /* 8-bit grayscale is stored as raw rows; try to compress it here.  A text
-     * page is mostly flat paper and shrinks several-fold, but a photo has
-     * almost no runs and RLE costs ~1 byte per 128.  Keep the encoded stream
-     * only when it is actually smaller, so a noisy page never grows. */
-    use_rle = 0;
+    /* 8-bit grayscale is the only shape that reaches the PDF as raw bytes.
+     * Compress it, and keep the result only when it is actually smaller, so
+     * an incompressible page never grows. */
     img = pg->data;
     img_len = pg->len;
     if (!pg->is_jpeg && bpc == 8) {
-        if (rle_put(&rle, pg->data, pg->len) < 0) {
+#ifdef ESCL_HAVE_ZLIB
+        if (flate_put(&comp, pg->data, pg->len) < 0) {
             return -1;
         }
-        if (rle.len < pg->len) {
-            use_rle = 1;
-            img = rle.data;
-            img_len = rle.len;
+        if (comp.len < pg->len) {
+            img = comp.data;
+            img_len = comp.len;
+            filter = "/Filter /FlateDecode ";
         }
+#else
+        if (rle_put(&comp, pg->data, pg->len) < 0) {
+            return -1;
+        }
+        if (comp.len < pg->len) {
+            img = comp.data;
+            img_len = comp.len;
+            filter = "/Filter /RunLengthDecode ";
+        }
+#endif
     }
 
     if (w_setoff(w, image_obj, w_tell(w)) < 0 ||
@@ -318,24 +355,24 @@ int pdfw_page(pdfw *w, const km_page *pg) {
                  "%ld 0 obj\n<< /Type /XObject /Subtype /Image "
                  "/Width %u /Height %u /ColorSpace %s /BitsPerComponent %d ",
                  image_obj, pg->width, pg->height, colorspace, bpc) < 0) {
-        sb_free(&rle);
+        sb_free(&comp);
         return -1;
     }
 
     if (pg->is_jpeg) {
         if (w_printf(w, "/Filter /DCTDecode ") < 0) {
-            sb_free(&rle);
+            sb_free(&comp);
             return -1;
         }
     } else if (bpc == 1) {
         /* The scanner emits 1 = black; PDF DeviceGray uses 0 = black. */
         if (w_printf(w, "/Decode [1 0] ") < 0) {
-            sb_free(&rle);
+            sb_free(&comp);
             return -1;
         }
-    } else if (use_rle) {
-        if (w_printf(w, "/Filter /RunLengthDecode ") < 0) {
-            sb_free(&rle);
+    } else if (filter) {
+        if (w_printf(w, "%s", filter) < 0) {
+            sb_free(&comp);
             return -1;
         }
     }
@@ -343,10 +380,10 @@ int pdfw_page(pdfw *w, const km_page *pg) {
     if (w_printf(w, "/Length %zu >>\nstream\n", img_len) < 0 ||
         w_put(w, img, img_len) < 0 ||
         w_put(w, "\nendstream\nendobj\n", 18) < 0) {
-        sb_free(&rle);
+        sb_free(&comp);
         return -1;
     }
-    sb_free(&rle);
+    sb_free(&comp);
 
     w->npages++;
     /* Hand the page to the client now: the next one takes seconds to scan. */

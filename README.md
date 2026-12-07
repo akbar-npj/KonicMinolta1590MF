@@ -126,7 +126,7 @@ km1590mf-driver/
 │   ├── escl_pdf.c/.h             # Minimal single-page PDF writer
 │   ├── escl_mdns.c/.h            # Raw mDNS responder (_uscan._tcp)
 │   ├── escl_shim.service         # systemd unit
-│   └── Makefile                  # libc-only build; cross-compiles for OpenWrt
+│   └── Makefile                  # libc-only build; optional zlib; cross-compiles for OpenWrt
 ├── tests/
 │   ├── test_raster_encoder.cc    # Unit tests for raster compression
 │   ├── test_scanner_protocol.py  # Unit tests for PackBits and framing
@@ -350,10 +350,11 @@ cd escl && make
 
 It is a 76 KB daemon that links **libc only** — no libusb, libjpeg, SANE or
 Avahi — because it reaches the scanner over its own network scan port (54921)
-and advertises itself over raw mDNS. It returns PDF for mono/gray/color and
-passes color JPEG through untouched. The scanner then appears in macOS
-**Image Capture** and **Preview → Import from Scanner**, with working multi-page
-ADF.
+and advertises itself over raw mDNS. zlib is optional: when present, grayscale
+PDF pages are compressed with `/FlateDecode`; `make ZLIB=0` builds without it.
+It returns PDF for mono/gray/color and passes color JPEG through untouched. The
+scanner then appears in macOS **Image Capture** and **Preview → Import from
+Scanner**, with working multi-page ADF.
 
 👉 **[Apple Integration Guide (docs/APPLE_GUIDE.md)](docs/APPLE_GUIDE.md)**
 
