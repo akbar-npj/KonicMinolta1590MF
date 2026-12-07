@@ -398,8 +398,15 @@ device.
 
 ### 5.5 Measured against the device
 
-The status-driven flow was replayed with `curl` against the real scanner, with
-the same polling the app does:
+Mopria Scan (`okhttp/5.3.2`, Android 14) now shows the **Scan source** dropdown
+and completes scans from both Flatbed and Feeder. Its `POST /eSCL/ScanJobs`
+includes an `InputSource` only once it has parsed the capabilities — the
+platen-only fallback it used before sent no `InputSource` at all and asked for
+200 dpi RGB24 PDF, which is the tell-tale sign that the app ignored the
+document and used its built-in defaults.
+
+The status-driven flow was also replayed with `curl` against the real scanner,
+with the same polling the app does:
 
 * Platen, A4 at 300 dpi, 1-bit: `Processing/0/1` for 11 s, then
   `Completed/1/1`; `NextDocument` returned a 1,065,589-byte PDF in 0.0 s, the
@@ -407,6 +414,11 @@ the same polling the app does:
 * Feeder with three sheets, same settings and `-b`: `Processing/0/1` for 40 s,
   then `Completed/1/1`; one `NextDocument` returned a 3,179,549-byte, 3-page
   PDF, followed by 404 and a clean `DELETE`.
+
+The capabilities document was decoded with the OpenPrinting go-mfp eSCL client
+as an independent parser check: `adf: present`, four intents, `capacity=50`,
+`options=[DetectPaperLoaded]`, and `status: adf ScannerAdfLoaded`. Before the
+`scan:Adf` casing fix the same parser reported `adf: absent`.
 
 If the app still reports a failure, the log line to read is
 `escl: job N: S page(s) buffered in T s`. Zero pages means the source had
