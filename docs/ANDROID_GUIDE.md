@@ -302,9 +302,9 @@ HTTP, which Android apps can drive directly.
 3. Make sure the phone is on the **same Wi-Fi network** as the printer — mDNS
    does not cross routers or VLANs.
 4. Open Mopria Scan; **KONICA MINOLTA pagepro 1590MF** appears in the list.
-5. Scan. Mopria Scan has no source or colour selector: it sends its own
-   default settings. Use the shim's control page to choose Flatbed or Document
-   feeder (see the notes below).
+5. Pick **Flatbed** or **Document feeder** in the app's **Scan source**
+   dropdown and scan. The dropdown is shown because the shim advertises a
+   usable ADF; there is no per-app default to configure on the shim side.
 
 Notes:
 
@@ -312,12 +312,12 @@ Notes:
   document per sheet, which is the only shape that survives the client apps.
 * `-m lineart` forces 1-bit black and white, which is also the fastest. Drop it
   to let the app choose colour or grayscale.
-* Mopria Scan always asks for the feeder, so an empty ADF makes the scan fail
-  with "scan job could not be completed". Put paper in the feeder, or open
-  `http://192.168.1.3:8080/` in Chrome on the phone and tap **Flatbed**. The
-  choice applies to the next job, with no restart.
-* The same page switches the colour mode, and proves that discovery and the
-  HTTP port both work — worth opening first when the scanner does not appear.
+* An empty feeder fails the scan with "scan job could not be completed", which
+  is the correct answer: put paper in the feeder or choose Flatbed.
+* The shim's control page (`http://192.168.1.3:8080/`) can still force a source
+  or colour mode for apps that have no selector of their own (ScanAble), and
+  proves that discovery and the HTTP port both work — worth opening first when
+  the scanner does not appear.
 * The shim's `-v` log shows the app's `User-Agent`, the negotiated source and
   each document — the first place to look when a scan comes back wrong.
 
