@@ -75,6 +75,37 @@ sudo lpadmin -p KM_pagepro_1590MF -o printer-is-shared=true
 ```
 Now, any **iPhone (AirPrint), iPad, Android device (Mopria), macOS, or Linux/Windows PC** on your Wi-Fi network can discover and print to the pagepro 1590MF completely driverless! CUPS accepts the standard PDF/raster stream from the mobile device, renders it via `rastertokm1590mf`, and transmits it to the printer.
 
+#### One printer, two entries on Android
+
+If the same printer is installed in CUPS **twice** — for example a USB queue
+(`usb://KONICA MINOLTA/pagepro 1590MF`) and a network queue
+(`socket://<PRINTER_IP>:9100`) — CUPS advertises both over Bonjour, and Android
+lists two printers with slightly different names. It is not two devices.
+
+```bash
+lpstat -v                      # spot two queues for the same model
+avahi-browse -t _ipp._tcp      # both instances appear
+```
+
+Keep both queues working locally and advertise only one:
+
+```bash
+# Hide the USB queue from the network; local USB printing keeps working.
+sudo lpadmin -p KM_pagepro_1590MF -o printer-is-shared=false
+
+# Or hide the network queue instead, if the USB one is the default.
+sudo lpadmin -p KM_pagepro_1590MF_net -o printer-is-shared=false
+```
+
+The setting applies to both `_ipp._tcp` and `_ipps._tcp`. Android caches the
+printer list, so force-stop the print service (Settings → Apps → Mopria Print
+Service → Force stop) or reopen the print dialog after the change.
+
+A Bonjour browse may also show the printer's own `1590mDNS` entry. That is the
+device's embedded print server, and it only offers
+`application/vnd.brother-hbp`, which Mopria cannot print, so it is ignored by
+mobile clients.
+
 ---
 
 ## 3. Supported Hardware
