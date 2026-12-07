@@ -179,12 +179,69 @@ pdfw *pdfw_open(pdf_sink sink, void *ctx) {
     return w;
 }
 
+/* PDF RunLengthDecode, used for 8-bit grayscale rows.
+ *
+ * A header byte 0..127 introduces that many + 1 literal bytes; 129..255
+ * repeats the next byte 257 - header times; 128 ends the data.  Scanned
+ * gray pages are mostly flat paper, so this removes most of the 8 MB a raw
+ * A4 page costs without needing zlib. */
+static int rle_put(sbuf *s, const uint8_t *in, size_t n) {
+    size_t i = 0;
+
+    while (i < n) {
+        size_t run = 1;
+
+        while (i + run < n && run < 128 && in[i + run] == in[i]) {
+            run++;
+        }
+        /* A repeat costs two bytes, so a pair only ties with carrying it in a
+         * literal and breaks the literal in two.  Require three. */
+        if (run >= 3) {
+            uint8_t hdr = (uint8_t)(257 - run);
+
+            if (sb_put(s, &hdr, 1) < 0 || sb_put(s, in + i, 1) < 0) {
+                return -1;
+            }
+            i += run;
+            continue;
+        }
+
+        /* Literal run: stop before the next run a repeat can encode, and
+         * never exceed the 128-byte limit. */
+        {
+            size_t start = i++;
+
+            while (i < n && i - start < 128 &&
+                   !(i + 2 < n && in[i] == in[i + 1] &&
+                     in[i] == in[i + 2])) {
+                i++;
+            }
+            uint8_t hdr = (uint8_t)(i - start - 1);
+
+            if (sb_put(s, &hdr, 1) < 0 ||
+                sb_put(s, in + start, i - start) < 0) {
+                return -1;
+            }
+        }
+    }
+
+    {
+        uint8_t eod = 128;
+
+        return sb_put(s, &eod, 1);
+    }
+}
+
 int pdfw_page(pdfw *w, const km_page *pg) {
     double wpt, hpt;
     const char *colorspace;
     int bpc;
     int i;
     long page_obj, content_obj, image_obj;
+    sbuf rle = { 0 };
+    const void *img;
+    size_t img_len;
+    int use_rle;
 
     if (!w || w->failed || !pg || !pg->data || pg->len == 0 ||
         pg->width == 0 || pg->height == 0 || pg->dpi == 0) {
@@ -238,30 +295,58 @@ int pdfw_page(pdfw *w, const km_page *pg) {
         }
     }
 
+    /* 8-bit grayscale is stored as raw rows; try to compress it here.  A text
+     * page is mostly flat paper and shrinks several-fold, but a photo has
+     * almost no runs and RLE costs ~1 byte per 128.  Keep the encoded stream
+     * only when it is actually smaller, so a noisy page never grows. */
+    use_rle = 0;
+    img = pg->data;
+    img_len = pg->len;
+    if (!pg->is_jpeg && bpc == 8) {
+        if (rle_put(&rle, pg->data, pg->len) < 0) {
+            return -1;
+        }
+        if (rle.len < pg->len) {
+            use_rle = 1;
+            img = rle.data;
+            img_len = rle.len;
+        }
+    }
+
     if (w_setoff(w, image_obj, w_tell(w)) < 0 ||
         w_printf(w,
                  "%ld 0 obj\n<< /Type /XObject /Subtype /Image "
                  "/Width %u /Height %u /ColorSpace %s /BitsPerComponent %d ",
                  image_obj, pg->width, pg->height, colorspace, bpc) < 0) {
+        sb_free(&rle);
         return -1;
     }
 
     if (pg->is_jpeg) {
         if (w_printf(w, "/Filter /DCTDecode ") < 0) {
+            sb_free(&rle);
             return -1;
         }
     } else if (bpc == 1) {
         /* The scanner emits 1 = black; PDF DeviceGray uses 0 = black. */
         if (w_printf(w, "/Decode [1 0] ") < 0) {
+            sb_free(&rle);
+            return -1;
+        }
+    } else if (use_rle) {
+        if (w_printf(w, "/Filter /RunLengthDecode ") < 0) {
+            sb_free(&rle);
             return -1;
         }
     }
 
-    if (w_printf(w, "/Length %zu >>\nstream\n", pg->len) < 0 ||
-        w_put(w, pg->data, pg->len) < 0 ||
+    if (w_printf(w, "/Length %zu >>\nstream\n", img_len) < 0 ||
+        w_put(w, img, img_len) < 0 ||
         w_put(w, "\nendstream\nendobj\n", 18) < 0) {
+        sb_free(&rle);
         return -1;
     }
+    sb_free(&rle);
 
     w->npages++;
     /* Hand the page to the client now: the next one takes seconds to scan. */
