@@ -262,23 +262,19 @@ Run it on the router:
 /usr/bin/escl_shim -H 192.168.1.100
 ```
 
-`procd` init script (`/etc/init.d/escl_shim`):
+`procd` init script and UCI config, kept in `escl/openwrt/` exactly as they
+run on the router:
 
 ```sh
-#!/bin/sh /etc/rc.common
-START=95
-STOP=10
-USE_PROCD=1
-
-start_service() {
-    procd_open_instance
-    procd_set_param command /usr/bin/escl_shim -H 192.168.1.100
-    procd_set_param respawn
-    procd_set_param stdout 1
-    procd_set_param stderr 1
-    procd_close_instance
-}
+cp escl/openwrt/escl_shim.init   /etc/init.d/escl_shim
+cp escl/openwrt/escl_shim.config /etc/config/escl_shim
+chmod 755 /etc/init.d/escl_shim
+sed -i "s/192\.168\.9\.100/192.168.1.100/" /etc/config/escl_shim
+/etc/init.d/escl_shim enable && /etc/init.d/escl_shim start
 ```
+
+The script is UCI-driven (`host`, `port`, `listen_port`, `name`,
+`adf_batch`) and does nothing when `enabled` is 0 or `host` is empty.
 
 The shim binds `8080/tcp` (eSCL) and `5353/udp` (mDNS).  If `avahi-daemon` is
 also running it coexists — both set `SO_REUSEPORT`.
