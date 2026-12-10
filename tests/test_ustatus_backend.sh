@@ -73,8 +73,14 @@ sleep 0.4
 err=$(DEVICE_URI="km1590mf://127.0.0.1:$PORT" KM_STATUS_GRACE=2 \
       "$BACKEND" 1 user title 1 PageSize=A4 /tmp/ustatus_job.txt 2>&1 >/dev/null)
 case "$err" in
-    *media-jam-error*) bad "jam reason raised without a jam: $err" ;;
+    *"+media-jam-error"*) bad "jam reason raised without a jam: $err" ;;
     *) pass "no jam reason" ;;
+esac
+# The managed reasons are cleared at job start so a stale one from an
+# earlier job does not stick; that is the only reason a bare "-" is expected.
+case "$err" in
+    *"STATE: -media-jam-error"*) pass "stale reasons are cleared" ;;
+    *) bad "no clear at job start: $err" ;;
 esac
 
 echo "== bad URI is rejected"

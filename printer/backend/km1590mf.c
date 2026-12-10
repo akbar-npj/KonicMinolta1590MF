@@ -187,6 +187,23 @@ static const char *reason_for(const char *display, int online)
     return NULL;
 }
 
+/* printer-state-reasons outlives this process: a reason raised by an earlier
+ * job stays set until something clears it, and a per-job backend only ever
+ * sees the engine as it is now.  We are the only writer of these six, so
+ * every job starts by clearing them; the first status block re-raises
+ * whatever is still true. */
+static void clear_managed_reasons(void)
+{
+    static const char *const managed[] = {
+        "media-jam-error", "toner-empty-error", "cover-open-error",
+        "media-empty-error", "media-size-error", "offline-report"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(managed) / sizeof(managed[0]); i++)
+        fprintf(stderr, "STATE: -%s\n", managed[i]);
+}
+
 static void publish(const struct status *st, const char **current_reason)
 {
     const char *reason = reason_for(st->display, st->online);
@@ -405,6 +422,8 @@ int main(int argc, char *argv[])
         fprintf(stderr, "ERROR: " PROGNAME ": DEVICE_URI must be km1590mf://host[:port]\n");
         return CUPS_BACKEND_FAILED;
     }
+
+    clear_managed_reasons();
 
     {
         const char *g = getenv("KM_STATUS_GRACE");
