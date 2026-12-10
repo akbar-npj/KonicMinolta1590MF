@@ -9,6 +9,8 @@ bizhub15_16_pp1580MF_1590MF_Win/
 # Build artifacts
 *.o
 printer/rastertokm1590mf
+printer/km1590mf
+printer/km1590mf-topdf
 tests/test_raster_encoder
 tests/test_sane_proto
 tests/test_sane_abi

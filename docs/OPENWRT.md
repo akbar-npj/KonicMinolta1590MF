@@ -156,6 +156,66 @@ lp -h router:631 -d KM1590MF /etc/hostname
 ippfind -T 3
 ```
 
+### 4.1 The filters the feed does not have
+
+`rastertokm1590mf` consumes **CUPS raster** and nothing else.  On a desktop
+distro `cups-filters` supplies the chain that gets a job there; the OpenWrt
+feed does not package `cups-filters`, so three conversions have to be provided
+locally, all from this repository:
+
+| File | Goes to | Role |
+|---|---|---|
+| `printer/km1590mf-topdf` | `/usr/lib/cups/filter/` | text/plain, JPEG, PNG -> PDF (libpng + zlib; JPEG is passed through as DCTDecode) |
+| `printer/mime/km1590mf.convs` | `/usr/share/cups/mime/` | PDF -> CUPS raster via `pdftoraster` |
+| `printer/mime/km1590mf-postscript.convs` | `/usr/share/cups/mime/` | PostScript -> CUPS raster via `pdftoraster` |
+| `printer/mime/km1590mf-import.convs` | `/usr/share/cups/mime/` | text/JPEG/PNG -> PDF via `km1590mf-topdf` (cost 50) |
+
+Without the first two a PDF job is rejected at submission ("no filter able to
+produce application/vnd.cups-raster"); without `km1590mf-postscript.convs` a
+`.ps` job fails the same way; without the import rule `lp file.txt` and
+phone-side PNG/JPEG prints fail.  All four are installed by `install.sh` on a
+normal host and must be copied by hand on the router.
+
+### 4.2 Reporting engine state (paper jam, cover open)
+
+The filter is write-only: it never reads from the printer, so a jam reaches
+the user as a job that silently stops.  The engine does report its state over
+PJL, and `printer/km1590mf` is a CUPS backend that reads it:
+
+```sh
+cp printer/km1590mf /usr/lib/cups/backend/km1590mf
+chmod 755 /usr/lib/cups/backend/km1590mf
+lpadmin -p KM1590MF -v km1590mf://192.168.1.100:9100 -P ... -E
+```
+
+The backend enables `@PJL USTATUS DEVICE=ON` before the job and parses the
+blocks the printer pushes:
+
+```
+@PJL USTATUS DEVICE
+CODE=40021
+DISPLAY="Paper Jam"
+ONLINE=TRUE
+\x0c
+```
+
+Each block becomes `STATE: <DISPLAY>` plus a differential
+`STATE: +media-jam-error` / `STATE: -media-jam-error`, which cupsd turns into
+`printer-state-reasons` — visible in `lpstat -l -p`, the web UI and IPP
+clients.  The mapping is by DISPLAY text (jam, cover/door, no paper, toner,
+paper size); the numeric code is carried in the message, because only
+`40000 = Sleep` is confirmed on hardware.
+
+Check the device without printing:
+
+```sh
+km1590mf --probe km1590mf://192.168.1.100
+# 40000	online	Sleep
+```
+
+The backend keeps the connection open for `KM_STATUS_GRACE` seconds (default
+5) after the last byte so the final status of the job is still collected.
+
 ## 5. Serving scanning from the router
 
 The eSCL shim is the part that fits a router best: it needs **no** libusb,
@@ -257,11 +317,14 @@ router and leave the shim wherever the scanner is reachable.
 1. `opkg print-architecture` — note 32-bit vs 64-bit.
 2. Install `cups`, `cups-filters`, a PDF interpreter, `avahi-daemon`.
 3. Cross-compile `printer/rastertokm1590mf`, copy filter + PPD.
-4. `lpadmin` the queue against `socket://192.168.1.100:9100`.
-5. `cupsctl --share-printers --remote-any`, open 631/tcp on `lan`.
-6. Point `RequestRoot` at tmpfs.
-7. Cross-compile `escl/escl_shim`, install the procd script, start it.
-8. From a phone: Settings → Printing → pick the entry ending in
+4. Copy `km1590mf-topdf` and the three `printer/mime/*.convs` (§4.1) —
+   without them only PDF and PostScript jobs work.
+5. `lpadmin` the queue against `socket://192.168.1.100:9100`, or
+   `km1590mf://192.168.1.100:9100` if you also want jam reporting (§4.2).
+6. `cupsctl --share-printers --remote-any`, open 631/tcp on `lan`.
+7. Point `RequestRoot` at tmpfs.
+8. Cross-compile `escl/escl_shim`, install the procd script, start it.
+9. From a phone: Settings → Printing → pick the entry ending in
    **"Open Source Driver"**.  From a Mac: Printers & Scanners → **+** → same
    entry.
-9. Confirm scanning appears: `avahi-browse -rt _uscan._tcp` on a client.
+10. Confirm scanning appears: `avahi-browse -rt _uscan._tcp` on a client.

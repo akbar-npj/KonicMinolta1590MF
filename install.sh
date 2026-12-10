@@ -62,6 +62,29 @@ if [ "$FILTER_INSTALLED" -eq 0 ]; then
     echo "  -> Created /usr/lib/cups/filter and installed filter."
 fi
 
+# The filter only consumes CUPS raster.  On a normal distro cups-filters
+# supplies texttopdf/imagetoraster; on OpenWrt it does not, so ship the
+# text/JPEG/PNG -> PDF helper and the MIME rules that route jobs into it.
+if [ -x "$SCRIPT_DIR/printer/km1590mf-topdf" ]; then
+    $SUDO cp -f "$SCRIPT_DIR/printer/km1590mf-topdf" /usr/lib/cups/filter/km1590mf-topdf
+    $SUDO chmod 755 /usr/lib/cups/filter/km1590mf-topdf
+    echo "  -> Installed /usr/lib/cups/filter/km1590mf-topdf"
+
+    MIME_DIR=/usr/share/cups/mime
+    [ -d "$MIME_DIR" ] || MIME_DIR=/etc/cups
+    $SUDO cp -f "$SCRIPT_DIR"/printer/mime/*.convs "$MIME_DIR/"
+    $SUDO chmod 644 "$MIME_DIR"/km1590mf*.convs
+    echo "  -> Installed MIME rules to $MIME_DIR/"
+fi
+
+# Optional: the USTATUS backend, which reports paper jams and other engine
+# state as printer-state-reasons.  Only useful for network queues.
+if [ -x "$SCRIPT_DIR/printer/km1590mf" ]; then
+    $SUDO cp -f "$SCRIPT_DIR/printer/km1590mf" /usr/lib/cups/backend/km1590mf
+    $SUDO chmod 755 /usr/lib/cups/backend/km1590mf
+    echo "  -> Installed /usr/lib/cups/backend/km1590mf (km1590mf:// queues)"
+fi
+
 # 3. Install PPD Models
 echo ""
 echo "[3/5] Installing CUPS PPD printer descriptions..."
