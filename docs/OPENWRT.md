@@ -120,12 +120,14 @@ opkg install cups cups-client cups-filters poppler-utils avahi-daemon avahi-util
 ```
 
 Create the queue.  Point it straight at the printer's raw port — the router
-reaches the printer over its own Ethernet/Wi-Fi, no dongle needed:
+reaches the printer over its own Ethernet/Wi-Fi, no dongle needed.  Use the
+`km1590mf://` backend (§4.2) if you want jam and cover-open reporting; plain
+`socket://` also works, it just cannot see the engine's state:
 
 ```sh
 lpadmin -p KM1590MF \
         -E \
-        -v socket://192.168.1.100:9100 \
+        -v km1590mf://192.168.1.100:9100 \
         -P /etc/cups/ppd/km-pagepro1590mf.ppd \
         -D "KONICA MINOLTA pagepro 1590MF" \
         -o printer-is-shared=true
@@ -193,28 +195,44 @@ blocks the printer pushes:
 
 ```
 @PJL USTATUS DEVICE
-CODE=40021
-DISPLAY="Paper Jam"
-ONLINE=TRUE
+CODE=65016
+DISPLAY="Jam Inside"
+ONLINE=FALSE
 \x0c
 ```
 
-Each block becomes `STATE: <DISPLAY>` plus a differential
-`STATE: +media-jam-error` / `STATE: -media-jam-error`, which cupsd turns into
-`printer-state-reasons` — visible in `lpstat -l -p`, the web UI and IPP
-clients.  The mapping is by DISPLAY text (jam, cover/door, no paper, toner,
-paper size); the numeric code is carried in the message, because only
-`40000 = Sleep` is confirmed on hardware.
+Each block produces a differential `STATE: +media-jam-error` /
+`STATE: -media-jam-error`, which cupsd turns into `printer-state-reasons` —
+visible in `lpstat -l -p`, the web UI and IPP clients — plus an `INFO:` line
+carrying the display text and the numeric code.
+
+The differential form is deliberate: a bare `STATE: <text>` tells cupsd to
+**replace** the whole reason set, so the engine's display text would be stored
+as a reason of its own and `lpstat -l -p` would show e.g. `Alerts: Ready`.
+The human-readable text therefore goes out as `INFO:` only.
+
+The mapping is by DISPLAY text (jam, cover/door, no paper, toner, paper size);
+the numeric code is carried in the message.  Codes confirmed on hardware:
+
+| CODE  | DISPLAY     | ONLINE | reason raised     |
+|-------|-------------|--------|-------------------|
+| 10001 | Ready       | TRUE   | —                 |
+| 10003 | Please Wait | TRUE   | —                 |
+| 40000 | Sleep       | TRUE   | —                 |
+| 65016 | Jam Inside  | FALSE  | `media-jam-error` |
 
 Check the device without printing:
 
 ```sh
 km1590mf --probe km1590mf://192.168.1.100
-# 40000	online	Sleep
+# 10001	online	Ready
 ```
 
-The backend keeps the connection open for `KM_STATUS_GRACE` seconds (default
-5) after the last byte so the final status of the job is still collected.
+State is sampled **only while a job is being sent**: CUPS has no way to poll a
+backend, so a jam that appears while the queue is idle is not noticed until
+the next job starts.  The backend keeps the connection open for
+`KM_STATUS_GRACE` seconds (default 5) after the last byte so the final status
+of the job is still collected.
 
 ## 5. Serving scanning from the router
 
@@ -319,8 +337,9 @@ router and leave the shim wherever the scanner is reachable.
 3. Cross-compile `printer/rastertokm1590mf`, copy filter + PPD.
 4. Copy `km1590mf-topdf` and the three `printer/mime/*.convs` (§4.1) —
    without them only PDF and PostScript jobs work.
-5. `lpadmin` the queue against `socket://192.168.1.100:9100`, or
-   `km1590mf://192.168.1.100:9100` if you also want jam reporting (§4.2).
+5. Install `printer/km1590mf` as a backend (§4.2), then `lpadmin` the queue
+   against `km1590mf://192.168.1.100:9100`; plain `socket://…:9100` works too
+   but loses jam reporting.
 6. `cupsctl --share-printers --remote-any`, open 631/tcp on `lan`.
 7. Point `RequestRoot` at tmpfs.
 8. Cross-compile `escl/escl_shim`, install the procd script, start it.

@@ -204,7 +204,11 @@ static void publish(const struct status *st, const char **current_reason)
         *current_reason = NULL;
     }
 
-    fprintf(stderr, "STATE: %s\n", st->display);
+    /* Do NOT emit a bare "STATE: <display>": cupsd treats that form as a
+     * replacement for the whole reason set, so the engine's display text
+     * would end up as a bogus printer-state-reason ("Alerts: Ready").
+     * The human-readable text goes out as INFO:, which cupsd stores as
+     * job-printer-state-message. */
     fprintf(stderr, "INFO: %s (code %s, online=%s)\n",
             st->display, st->code[0] ? st->code : "?",
             st->online ? "yes" : "no");
@@ -263,7 +267,9 @@ static void handle_block(const char *block, size_t len,
         }
     }
 
-    if (got && st->display[0])
+    /* current_reason == NULL means "parse only": probe mode must not emit
+     * STATE lines, which would be noise for a scripted caller. */
+    if (got && st->display[0] && current_reason)
         publish(st, current_reason);
 }
 
@@ -290,7 +296,6 @@ static int probe_once(const char *host, const char *port, struct status *out)
 {
     static const char q[] = "\033%-12345X@PJL\r\n@PJL INFO STATUS\r\n\033%-12345X";
     char buf[BLOCK_MAX];
-    const char *current_reason = NULL;
     int fd, n, i;
     size_t len = 0;
     int found = 0;
@@ -324,7 +329,7 @@ static int probe_once(const char *host, const char *port, struct status *out)
             struct status st;
             if (!ff)
                 break;
-            handle_block(buf, (size_t)(ff - buf), &st, &current_reason);
+            handle_block(buf, (size_t)(ff - buf), &st, NULL);
             if (st.display[0]) {
                 *out = st;
                 found = 1;

@@ -32,6 +32,11 @@ case "$out" in
     *40000*Sleep*) pass "probe reports CODE=40000 Sleep" ;;
     *) bad "unexpected probe output: $out" ;;
 esac
+# probe mode parses only; it must not emit STATE lines to its caller.
+case "$out" in
+    *"STATE:"*) bad "probe emitted STATE: $out" ;;
+    *) pass "probe is quiet" ;;
+esac
 
 echo "== job path: jam then clear"
 # A page ends with a form feed, exactly like rastertokm1590mf's output.
@@ -53,6 +58,12 @@ case "$err" in
     *"Paper Jam"*) pass "DISPLAY text is reported" ;;
     *) bad "DISPLAY text missing" ;;
 esac
+
+# cupsd treats "STATE: <text>" as a replacement for the whole reason set, so
+# any non-differential STATE line turns the display text into a bogus reason.
+echo "== reasons are differential only"
+bare=$(printf '%s\n' "$err" | sed -n 's/^STATE: //p' | grep -v '^[+-]')
+if [ -z "$bare" ]; then pass "no bare STATE: line"; else bad "bare STATE: line(s): $bare"; fi
 
 echo "== no jam: no reason is raised"
 kill $FAKE 2>/dev/null; wait $FAKE 2>/dev/null
