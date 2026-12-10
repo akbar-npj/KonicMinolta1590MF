@@ -190,6 +190,14 @@ chmod 755 /usr/lib/cups/backend/km1590mf
 lpadmin -p KM1590MF -v km1590mf://192.168.1.100:9100 -P ... -E
 ```
 
+`printer/deploy-router.sh` does all of the above — cross-build, copy the
+backend, the `topdf` helper and the `.convs`, probe the device, and re-point
+the queue:
+
+```sh
+./printer/deploy-router.sh root@192.168.9.1 192.168.9.100 KM1590mf
+```
+
 The backend enables `@PJL USTATUS DEVICE=ON` before the job and parses the
 blocks the printer pushes:
 
