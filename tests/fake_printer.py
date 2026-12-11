@@ -10,9 +10,17 @@ Sequence on a connection:
   Sleep -> (job data arrives) -> Printing -> Paper Jam -> Sleep
 """
 import argparse
+import os
 import socket
 import sys
 import time
+
+
+def log_control(line):
+    path = os.environ.get("FAKE_LOG")
+    if path:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line + "\n")
 
 
 def block(code, display, online=True):
@@ -38,7 +46,7 @@ def safe_send(conn, data):
         return False
 
 
-def serve(port, with_jam, verbose):
+def serve(port, with_jam, sticky_jam, verbose):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
@@ -65,24 +73,30 @@ def serve(port, with_jam, verbose):
             try:
                 data = conn.recv(65536)
             except socket.timeout:
-                data = b""
+                continue
 
-            if data:
-                got_data = True
-                if not sent_printing:
-                    if not safe_send(conn, PRINTING):
-                        break
-                    sent_printing = True
-                if with_jam and b"\f" in data:
-                    safe_send(conn, JAM)
-            else:
-                if got_data:
+            if not data:
+                break
+
+            # The backend switches USTATUS off on its own connection when the
+            # job is over; record it and let the connection close.
+            if b"USTATUS DEVICE=OFF" in data or b"USTATUS JOB=OFF" in data:
+                log_control("USTATUSOFF")
+                break
+
+            got_data = True
+            if not sent_printing:
+                if not safe_send(conn, PRINTING):
                     break
+                sent_printing = True
+            if with_jam and b"\f" in data:
+                safe_send(conn, JAM)
 
-        if with_jam:
+        if with_jam and not sticky_jam:
             # Jam cleared once the job is over.
             safe_send(conn, READY)
-        safe_send(conn, SLEEP)
+        if not sticky_jam:
+            safe_send(conn, SLEEP)
         # Real engines keep the channel open after the last block; holding it
         # briefly also lets the backend's grace window see the final status.
         time.sleep(1.0)
@@ -97,9 +111,11 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=19100)
     ap.add_argument("--jam", action="store_true")
+    ap.add_argument("--jam-sticky", action="store_true",
+                    help="jam never clears; the last block is still the error")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
     try:
-        serve(a.port, a.jam, a.verbose)
+        serve(a.port, a.jam, a.jam_sticky, a.verbose)
     except KeyboardInterrupt:
         pass

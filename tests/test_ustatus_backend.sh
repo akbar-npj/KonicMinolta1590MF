@@ -19,6 +19,9 @@ bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=1; }
 
 [ -x "$BACKEND" ] || { echo "backend not built: $BACKEND"; exit 1; }
 
+export FAKE_LOG="${FAKE_LOG:-$(mktemp)}"
+: > "$FAKE_LOG"
+
 echo "== probe against the fake printer"
 python3 "$HERE/fake_printer.py" --port "$PORT" --jam --verbose 2>/tmp/fake_printer.log &
 FAKE=$!
@@ -64,6 +67,29 @@ esac
 echo "== reasons are differential only"
 bare=$(printf '%s\n' "$err" | sed -n 's/^STATE: //p' | grep -v '^[+-]')
 if [ -z "$bare" ]; then pass "no bare STATE: line"; else bad "bare STATE: line(s): $bare"; fi
+
+echo "== the engine is left able to sleep"
+if grep -q USTATUSOFF "$FAKE_LOG" 2>/dev/null; then
+    pass "USTATUS is switched off after the job"
+else
+    bad "backend never sent USTATUS DEVICE=OFF"
+fi
+
+echo "== a reason that outlives the job is cleared"
+kill $FAKE 2>/dev/null; wait $FAKE 2>/dev/null
+python3 "$HERE/fake_printer.py" --port "$PORT" --jam --jam-sticky 2>/dev/null &
+FAKE=$!
+sleep 0.4
+err=$(DEVICE_URI="km1590mf://127.0.0.1:$PORT" KM_STATUS_GRACE=2 \
+      "$BACKEND" 1 user title 1 PageSize=A4 /tmp/ustatus_job.txt 2>&1 >/dev/null)
+case "$err" in
+    *"+media-jam-error"*) pass "sticky jam is raised" ;;
+    *) bad "no +media-jam-error in: $err" ;;
+esac
+case "$err" in
+    *"STATE: -media-jam-error"*) pass "reason cleared at exit" ;;
+    *) bad "reason left behind: $err" ;;
+esac
 
 echo "== no jam: no reason is raised"
 kill $FAKE 2>/dev/null; wait $FAKE 2>/dev/null

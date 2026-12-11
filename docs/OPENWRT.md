@@ -242,6 +242,20 @@ the next job starts.  The backend keeps the connection open for
 `KM_STATUS_GRACE` seconds (default 5) after the last byte so the final status
 of the job is still collected.
 
+Two consequences worth knowing:
+
+* **USTATUS is switched off again when the job ends.**  The engine keeps the
+  setting until it is told otherwise, and while it is on it buffers
+  unsolicited blocks and stays out of its power-save state waiting to deliver
+  them — the printer never goes to sleep, and the next job is handed a replay
+  of the previous job's blocks (an old "No Paper" arriving first looks exactly
+  like a fresh error).
+* **The reasons are job-scoped.**  They are cleared at the start of a job and
+  again when the backend exits, because nothing runs afterwards to take one
+  back down.  A fault that outlives the job stays on the printer's own panel
+  and is raised again by the next job; CUPS does not keep showing it once the
+  job that found it is over.
+
 ## 5. Serving scanning from the router
 
 The eSCL shim is the part that fits a router best: it needs **no** libusb,

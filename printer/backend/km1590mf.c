@@ -143,6 +143,27 @@ static int tcp_connect(const char *host, const char *port)
     return fd;
 }
 
+/* The printer keeps USTATUS enabled until it is told otherwise, and while it
+ * is on the engine buffers unsolicited blocks and stays out of its power-save
+ * state waiting to deliver them.  Turning it off is what lets the device go
+ * back to sleep; it also stops the next job from being handed a replay of the
+ * previous job's blocks (a stale "No Paper" arriving before the current one
+ * looks exactly like a fresh error). */
+static void disable_ustatus(const char *host, const char *port)
+{
+    static const char off[] = "\033%-12345X@PJL\r\n"
+                              "@PJL USTATUS DEVICE=OFF\r\n"
+                              "@PJL USTATUS JOB=OFF\r\n"
+                              "\033%-12345X";
+    int fd = tcp_connect(host, port);
+
+    if (fd < 0)
+        return;
+
+    (void)write(fd, off, sizeof(off) - 1);
+    close(fd);
+}
+
 /* ------------------------------------------------------------------ */
 /* PJL status parsing                                                  */
 /* ------------------------------------------------------------------ */
@@ -554,5 +575,15 @@ int main(int argc, char *argv[])
     close(fd);
     if (infd != STDIN_FILENO)
         close(infd);
+
+    /* USTATUS is left enabled by the engine, so it has to be switched off on
+     * the way out or the device never returns to power save.  The reasons go
+     * with it: this process is their only writer, nothing runs after the job
+     * to take one back down, and a reason that outlives the fault it described
+     * is worse than no reason at all.  A fault that is still present is on the
+     * printer's own panel and is re-raised by the next job. */
+    disable_ustatus(host, port);
+    clear_managed_reasons();
+
     return stop_now ? CUPS_BACKEND_CANCEL : CUPS_BACKEND_OK;
 }
