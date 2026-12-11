@@ -109,6 +109,18 @@ case "$err" in
     *) bad "no clear at job start: $err" ;;
 esac
 
+echo "== a printer with power save off is reported, not silently obeyed"
+kill $FAKE 2>/dev/null; wait $FAKE 2>/dev/null
+python3 "$HERE/fake_printer.py" --port "$PORT" --powersave-off 2>/dev/null &
+FAKE=$!
+sleep 0.4
+err=$(DEVICE_URI="km1590mf://127.0.0.1:$PORT" KM_STATUS_GRACE=2 \
+      "$BACKEND" 1 user title 1 PageSize=A4 /tmp/ustatus_job.txt 2>&1 >/dev/null)
+case "$err" in
+    *"power save is off"*) pass "power save off is reported" ;;
+    *) bad "no power-save warning in: $err" ;;
+esac
+
 echo "== bad URI is rejected"
 err=$("$BACKEND" 1 u t 1 opts 2>&1 >/dev/null)
 rc=$?

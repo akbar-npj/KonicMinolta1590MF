@@ -37,6 +37,15 @@ PRINTING = block(b"40010", b"Printing")
 JAM = block(b"40021", b"Paper Jam")
 READY = block(b"40002", b"Ready")
 
+# Answers to the queries the backend sends when it closes the job.
+INFO_USTATUS_OFF = (
+    b"@PJL INFO USTATUS\r\n"
+    b"DEVICE=OFF [3 ENUMERATED]\r\n\tOFF\r\n\tON\r\n\tVERBOSE\r\n"
+    b"JOB=OFF [2 ENUMERATED]\r\n\tOFF\r\n\tON\r\n\x0c"
+)
+POWERSAVE_ON = b"@PJL DINQUIRE POWERSAVE\r\nON\r\n\x0c"
+POWERSAVE_OFF = b"@PJL DINQUIRE POWERSAVE\r\nOFF\r\n\x0c"
+
 
 def safe_send(conn, data):
     try:
@@ -46,7 +55,7 @@ def safe_send(conn, data):
         return False
 
 
-def serve(port, with_jam, sticky_jam, verbose):
+def serve(port, with_jam, sticky_jam, verbose, powersave_off=False):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
@@ -79,10 +88,21 @@ def serve(port, with_jam, sticky_jam, verbose):
                 break
 
             # The backend switches USTATUS off on its own connection when the
-            # job is over; record it and let the connection close.
+            # job is over, and confirms it took by asking INFO USTATUS back.
+            # Answer that, and the power-save question, before hanging up.
             if b"USTATUS DEVICE=OFF" in data or b"USTATUS JOB=OFF" in data:
                 log_control("USTATUSOFF")
+                # Answer in the order the backend asked, like the engine does.
+                if b"DINQUIRE POWERSAVE" in data:
+                    safe_send(conn, POWERSAVE_OFF if powersave_off else POWERSAVE_ON)
+                if b"INFO USTATUS" in data:
+                    safe_send(conn, INFO_USTATUS_OFF)
                 break
+
+            # A status query is not a job: the engine answers it without
+            # entering the printing state.
+            if b"INFO STATUS" in data:
+                continue
 
             got_data = True
             if not sent_printing:
@@ -113,9 +133,11 @@ if __name__ == "__main__":
     ap.add_argument("--jam", action="store_true")
     ap.add_argument("--jam-sticky", action="store_true",
                     help="jam never clears; the last block is still the error")
+    ap.add_argument("--powersave-off", action="store_true",
+                    help="report POWERSAVE=OFF like a printer that will not sleep")
     ap.add_argument("--verbose", action="store_true")
     a = ap.parse_args()
     try:
-        serve(a.port, a.jam, a.jam_sticky, a.verbose)
+        serve(a.port, a.jam, a.jam_sticky, a.verbose, a.powersave_off)
     except KeyboardInterrupt:
         pass

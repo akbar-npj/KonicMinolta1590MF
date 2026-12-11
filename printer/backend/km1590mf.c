@@ -65,6 +65,9 @@
 
 static volatile sig_atomic_t stop_now = 0;
 
+/* One line per job at most, not one per status block. */
+static int reported_powersave = 0;
+
 static void on_term(int sig)
 {
     (void)sig;
@@ -141,27 +144,6 @@ static int tcp_connect(const char *host, const char *port)
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
     return fd;
-}
-
-/* The printer keeps USTATUS enabled until it is told otherwise, and while it
- * is on the engine buffers unsolicited blocks and stays out of its power-save
- * state waiting to deliver them.  Turning it off is what lets the device go
- * back to sleep; it also stops the next job from being handed a replay of the
- * previous job's blocks (a stale "No Paper" arriving before the current one
- * looks exactly like a fresh error). */
-static void disable_ustatus(const char *host, const char *port)
-{
-    static const char off[] = "\033%-12345X@PJL\r\n"
-                              "@PJL USTATUS DEVICE=OFF\r\n"
-                              "@PJL USTATUS JOB=OFF\r\n"
-                              "\033%-12345X";
-    int fd = tcp_connect(host, port);
-
-    if (fd < 0)
-        return;
-
-    (void)write(fd, off, sizeof(off) - 1);
-    close(fd);
 }
 
 /* ------------------------------------------------------------------ */
@@ -258,6 +240,7 @@ static void handle_block(const char *block, size_t len,
     char line[512];
     size_t i = 0;
     int got = 0;
+    int ps_query = 0;
 
     memset(st, 0, sizeof(*st));
     st->online = 1;
@@ -274,7 +257,15 @@ static void handle_block(const char *block, size_t len,
         if (n == 0)
             continue;
 
-        if (!strncasecmp(line, "CODE=", 5)) {
+        if (!strncasecmp(line, "@PJL DINQUIRE POWERSAVE", 23)) {
+            ps_query = 1;
+        } else if (ps_query && !strcasecmp(line, "OFF")) {
+            if (!reported_powersave) {
+                reported_powersave = 1;
+                fprintf(stderr, "INFO: " PROGNAME ": printer power save is off, "
+                        "so it will not go to sleep (set @PJL DEFAULT POWERSAVE=ON)\n");
+            }
+        } else if (!strncasecmp(line, "CODE=", 5)) {
             {
                 size_t m = strlen(line + 5);
                 if (m >= sizeof(st->code))
@@ -323,6 +314,83 @@ static void drain_blocks(char *rx, size_t *rxlen,
         handle_block(rx, (size_t)(ff - rx), st, current_reason);
         *rxlen -= (size_t)(ff - rx) + 1;
         memmove(rx, ff + 1, *rxlen);
+    }
+}
+
+/* Turn USTATUS off once the job has been fully reported.
+ *
+ * This has to be a separate connection: the half-close that tells the engine
+ * the job is over is also what makes it send its last status block, so the
+ * command cannot be written on that socket.  And the printer serves one PJL
+ * session at a time, keeping a just-closed one for up to ~80 s -- a connection
+ * opened inside that window is accepted and then ignored, with no error.  So
+ * the command is confirmed by reading @PJL INFO USTATUS back and retried
+ * rather than written once and hoped for.
+ *
+ * USTATUS has to go off: the engine keeps it enabled, and the next job would
+ * otherwise be handed a replay of this one's blocks, so a stale "No Paper"
+ * arrives looking exactly like a fresh error.
+ *
+ * POWERSAVE is only asked about, never set: it is the machine's own setting,
+ * and with it off the printer will not sleep however the job ends.  The reply
+ * becomes one INFO line, so that is visible in the CUPS log. */
+static void disable_ustatus(const char *host, const char *port)
+{
+    static const char off[] = "\033%-12345X@PJL\r\n"
+                              "@PJL USTATUS DEVICE=OFF\r\n"
+                              "@PJL USTATUS JOB=OFF\r\n"
+                              "@PJL DINQUIRE POWERSAVE\r\n"
+                              "@PJL INFO USTATUS\r\n"
+                              "\033%-12345X";
+    int attempt;
+
+    for (attempt = 0; attempt < 4; attempt++) {
+        char buf[BLOCK_MAX + 1];
+        size_t len = 0;
+        int fd, i, off_confirmed = 0;
+
+        fd = tcp_connect(host, port);
+        if (fd < 0) {
+            usleep(250000);
+            continue;
+        }
+
+        (void)write(fd, off, sizeof(off) - 1);
+
+        for (i = 0; i < 16 && len < BLOCK_MAX; i++) {
+            fd_set rfds;
+            struct timeval tv = { 0, 250000 };
+            ssize_t r;
+
+            FD_ZERO(&rfds);
+            FD_SET(fd, &rfds);
+            if (select(fd + 1, &rfds, NULL, NULL, &tv) <= 0)
+                continue;
+
+            r = read(fd, buf + len, BLOCK_MAX - len);
+            if (r <= 0)
+                break;
+            len += (size_t)r;
+            buf[len] = '\0';
+            if (strstr(buf, "DEVICE=OFF")) {
+                off_confirmed = 1;
+                break;
+            }
+        }
+        close(fd);
+
+        if (len) {
+            struct status st;
+            const char *nr = NULL;
+            size_t rl = len;
+
+            drain_blocks(buf, &rl, &st, &nr);
+        }
+
+        if (off_confirmed)
+            return;
+
+        usleep(250000);
     }
 }
 
@@ -576,12 +644,12 @@ int main(int argc, char *argv[])
     if (infd != STDIN_FILENO)
         close(infd);
 
-    /* USTATUS is left enabled by the engine, so it has to be switched off on
-     * the way out or the device never returns to power save.  The reasons go
-     * with it: this process is their only writer, nothing runs after the job
-     * to take one back down, and a reason that outlives the fault it described
-     * is worse than no reason at all.  A fault that is still present is on the
-     * printer's own panel and is re-raised by the next job. */
+    /* Switch USTATUS off now that the engine has reported, and check that it
+     * took.  The reasons go with it: this process is their only writer,
+     * nothing runs after the job to take one back down, and a reason that
+     * outlives the fault it described is worse than no reason at all.  A
+     * fault that is still present is on the printer's own panel and is
+     * re-raised by the next job. */
     disable_ustatus(host, port);
     clear_managed_reasons();
 

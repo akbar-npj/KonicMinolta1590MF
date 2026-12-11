@@ -244,12 +244,31 @@ of the job is still collected.
 
 Two consequences worth knowing:
 
-* **USTATUS is switched off again when the job ends.**  The engine keeps the
-  setting until it is told otherwise, and while it is on it buffers
-  unsolicited blocks and stays out of its power-save state waiting to deliver
-  them — the printer never goes to sleep, and the next job is handed a replay
-  of the previous job's blocks (an old "No Paper" arriving first looks exactly
-  like a fresh error).
+* **USTATUS is switched off again when the job ends**, and the backend checks
+  that it took.  The engine keeps the setting until it is told otherwise, and
+  the next job would otherwise be handed a replay of the previous job's blocks
+  (an old "No Paper" arriving first looks exactly like a fresh error).  The
+  command goes over its own connection because the half-close that ends the
+  job is also what makes the engine report its last block; the printer serves
+  one PJL session at a time and ignores a new one for up to ~80 s after the
+  old closes, so the OFF is confirmed with `@PJL INFO USTATUS` and retried.
+* **Whether the printer sleeps is its own setting, not the backend's.**  Sleep
+  needs `POWERSAVE=ON` and a non-zero `POWERSAVETIME` in the machine; with
+  power save off it never sleeps however the job ends.  The backend asks
+  `@PJL DINQUIRE POWERSAVE` at the end of every job and logs one line when it
+  is off.  To check or set it by hand:
+
+  ```sh
+  printf '\033%-12345X@PJL\r\n@PJL DINQUIRE POWERSAVE\r\n\033%-12345X' \
+    | nc <printer> 9100
+  printf '\033%-12345X@PJL\r\n@PJL DEFAULT POWERSAVE=ON\r\n\033%-12345X' \
+    | nc <printer> 9100
+  ```
+
+  A sleeping engine answers `@PJL INFO STATUS` with `CODE=40000
+  DISPLAY="Sleep"`; awake is `CODE=10001 DISPLAY="Ready"`.  Any PJL query
+  wakes it, so use the panel (on the 1590MF the FAX button LED goes out) as
+  the ground truth, not a status query.
 * **The reasons are job-scoped.**  They are cleared at the start of a job and
   again when the backend exits, because nothing runs afterwards to take one
   back down.  A fault that outlives the job stays on the printer's own panel
